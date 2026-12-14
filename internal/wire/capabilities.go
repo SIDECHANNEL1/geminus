@@ -129,6 +129,9 @@ func RefusalHint(peer string, card NodeCard, detail string, useEd25519 bool) str
 // PromptLabel instead of SteerLabel), or "" when no mismatch hint applies.
 func SteerRefusalHint(peer string, card NodeCard, detail string, useEd25519 bool) string {
 	if h := RefusalHint(peer, card, detail, useEd25519); h != "" {
+		if !card.CapabilitiesVerified() || !card.HasCapability(CapSteer) {
+			return h + "; steering a running turn also requires " + CapSteer + " support (or resend after the running turn finishes)"
+		}
 		return h
 	}
 	lower := strings.ToLower(detail)

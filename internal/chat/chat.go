@@ -170,6 +170,9 @@ type App struct {
 	waiting map[string]bool
 	state   map[string]string
 	// Turn-order and steer tracking for the open conversation.
+	promptOrder       []string
+	inPromptOrder     map[string]bool
+	isTurn            map[string]bool
 	turnOrder         []string
 	turnNum           map[string]int
 	turnNonce         map[string]string
@@ -178,6 +181,7 @@ type App struct {
 	delivery          map[string]string
 	announcedFallback map[string]bool
 	skipPreSendPoll   bool
+	ignoreAskForLine  bool
 	nextHeaderSeq     int
 	pendingHeaderTag  string
 	steerHeaderTag    map[string]string
@@ -400,6 +404,7 @@ func (a *App) main(req request, in io.Reader, errw io.Writer) int {
 	}
 	updatedFrom := consumeUpdatedFrom()
 	a.initClawd(req)
+	a.syncGreeting()
 	a.initNotify(req)
 	// On a terminal: the prompt box. Otherwise line by line.
 	stop := func() {}

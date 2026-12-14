@@ -29,7 +29,7 @@ import urllib.parse
 import uuid
 
 from .ed25519_verify import verify_human_ed25519
-from .hermes_steer import probe_hermes_steer, steer_hermes_session
+from .hermes_steer import SteerOutcome, deliver_hermes_steer, probe_hermes_steer, steer_hermes_session
 from .mailbox import MailboxError, sign, verify
 from .stream_decode import (
     StreamPiece,
@@ -387,6 +387,14 @@ def shell_env(now: float | None = None) -> dict:
         if _shell_env["env"] is None or now - _shell_env["at"] > SHELL_ENV_SECONDS:
             _shell_env["env"], _shell_env["at"] = read_shell_env() or dict(os.environ), now
         return dict(_shell_env["env"])
+
+
+def _launch_env(environ: dict | None = None) -> dict:
+    """Effective environment for capability probes and child launches."""
+    base_env = dict(shell_env()) if environ is None else dict(environ)
+    if environ is None and "HERMES_HOME" in os.environ:
+        base_env["HERMES_HOME"] = os.environ["HERMES_HOME"]
+    return base_env
 
 
 def find_binary(name: str, cfg=None, env: dict | None = None) -> str:
@@ -871,10 +879,8 @@ def run_prompt(harness: Harness, binary: str, session: str, native: str | None, 
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     # The owner's environment: a program started through `env node` needs the owner's PATH too.
-    base_env = dict(shell_env()) if environ is None else dict(environ)
-    if environ is None and "HERMES_HOME" in os.environ:
-        base_env["HERMES_HOME"] = os.environ["HERMES_HOME"]
-    env = dict(base_env, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    env = dict(_launch_env(environ), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    deadline = time.monotonic() + timeout
     use_hermes_rpc_steer = (
         register_steer is not None
         and harness.id == "hermes"
@@ -944,31 +950,40 @@ def run_prompt(harness: Harness, binary: str, session: str, native: str | None, 
         thread.start()
 
     if use_hermes_rpc_steer:
-        def _deliver_hermes_rpc(steer_text: str) -> tuple[bool, str]:
-            session_ready.wait(timeout=2.0)
+        def _deliver_hermes_rpc(steer_text: str) -> tuple[bool, str, bool]:
+            call_deadline = min(deadline, time.monotonic() + 10.0)
+            wait_budget = min(2.0, max(0.0, call_deadline - time.monotonic()))
+            if wait_budget > 0.0:
+                session_ready.wait(timeout=wait_budget)
             if proc_done.is_set() or proc.poll() is not None:
-                return False, "the target turn already finished"
+                return False, "the target turn already finished", True
+            rem = call_deadline - time.monotonic()
+            if rem <= 0.0:
+                return False, "the target turn already finished", True
             target_sid = str(state.get("native") or session)
-            ok, reason = hermes_steer(binary, target_sid, steer_text, environ=env)
-            if not ok and target_sid != session:
-                ok, reason = hermes_steer(binary, session, steer_text, environ=env)
-            return bool(ok), str(reason or "")
+            res = _call_hermes_steer(hermes_steer, binary, target_sid, steer_text, env=env, timeout=rem)
+            if not res.ok and res.safe_to_promote and res.retryable_session and target_sid != session:
+                rem2 = call_deadline - time.monotonic()
+                if rem2 > 0.05 and not proc_done.is_set() and proc.poll() is None:
+                    res = _call_hermes_steer(hermes_steer, binary, session, steer_text, env=env, timeout=rem2)
+            return bool(res.ok), str(res.error or ""), bool(res.safe_to_promote)
 
         register_steer(_deliver_hermes_rpc)
     elif keep_stdin_for_steer:
-        def _deliver_stdin(steer_text: str) -> tuple[bool, str]:
+        def _deliver_stdin(steer_text: str) -> tuple[bool, str, bool]:
             if proc_done.is_set() or proc.poll() is not None or proc.stdin is None:
-                return False, "the target turn already finished"
+                return False, "the target turn already finished", True
             line = steer_text if steer_text.endswith("\n") else (steer_text + "\n")
             try:
                 with stdin_lock:
                     if proc_done.is_set() or proc.poll() is not None or proc.stdin.closed:
-                        return False, "the target turn already finished"
+                        return False, "the target turn already finished", True
                     proc.stdin.write(line.encode("utf-8"))
                     proc.stdin.flush()
-                return True, ""
+                return True, "", False
             except OSError as exc:
-                return False, exc.__class__.__name__
+                safe = proc_done.is_set() or proc.poll() is not None or isinstance(exc, BrokenPipeError)
+                return False, exc.__class__.__name__, safe
 
         register_steer(_deliver_stdin)
     elif register_steer is not None:
@@ -993,7 +1008,6 @@ def run_prompt(harness: Harness, binary: str, session: str, native: str | None, 
 
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     pending = b""       # jsonl modes: an unfinished line; grok: everything printed so far
-    deadline = time.monotonic() + timeout
     timed_out = False
     try:
         while True:
@@ -1079,6 +1093,44 @@ def _accepts_kwarg(fn, name: str) -> bool:
     return False
 
 
+_SAFE_NOT_ACTIVE_REASONS = (
+    "finish",
+    "not running",
+    "not found",
+    "no active",
+    "unknown session",
+    "no such session",
+    "session closed",
+)
+
+
+def _unpack_deliver_outcome(outcome: object) -> tuple[bool, str, bool]:
+    if isinstance(outcome, SteerOutcome):
+        return bool(outcome.ok), str(outcome.error or ""), bool(outcome.safe_to_promote)
+    if isinstance(outcome, tuple):
+        ok = bool(outcome[0]) if len(outcome) >= 1 else False
+        why = str(outcome[1] or "") if len(outcome) >= 2 else ""
+        if len(outcome) >= 3:
+            return ok, why, bool(outcome[2])
+        low = why.lower()
+        safe = any(marker in low for marker in _SAFE_NOT_ACTIVE_REASONS)
+        return ok, why, safe
+    return bool(outcome), "", False
+
+
+def _call_hermes_steer(fn, binary: str, session_id: str, text: str, *, env: dict, timeout: float) -> SteerOutcome:
+    kw: dict = {"environ": env}
+    if _accepts_kwarg(fn, "timeout"):
+        kw["timeout"] = timeout
+    raw = fn(binary, session_id, text, **kw)
+    if isinstance(raw, SteerOutcome):
+        return raw
+    ok, why, safe = _unpack_deliver_outcome(raw)
+    low = why.lower()
+    retryable = safe and any(marker in low for marker in _SAFE_NOT_ACTIVE_REASONS)
+    return SteerOutcome(ok, why, safe_to_promote=safe, retryable_session=retryable)
+
+
 @dataclass
 class _ActiveTurn:
     """Authoritative in-memory record of the one turn currently running for a session."""
@@ -1090,6 +1142,7 @@ class _ActiveTurn:
     program: Harness
     can_steer: bool
     lock: threading.Lock = field(default_factory=threading.Lock)
+    delivery_lock: threading.Lock = field(default_factory=threading.Lock)
     ready: threading.Event = field(default_factory=threading.Event)
     closing: bool = False
     deliver: object = None
@@ -1117,7 +1170,7 @@ class Bridge:
     def __init__(self, cfg, store, api: Api, *, harnesses=HARNESSES, find=find_binary, run=run_prompt,
                  clock=time.time, discover_models=discover_hermes_models,
                  sleep=time.sleep, session_lock_retry_delays=SESSION_LOCK_RETRY_DELAYS,
-                 hermes_steer=steer_hermes_session, probe_steer=probe_hermes_steer):
+                 hermes_steer=deliver_hermes_steer, probe_steer=probe_hermes_steer):
         self.cfg, self.store, self.api = cfg, store, api
         self._harnesses, self._find, self._run, self._clock = harnesses, find, run, clock
         self._discover_models = discover_models
@@ -1130,6 +1183,7 @@ class Bridge:
         self._active_turns: dict[str, _ActiveTurn] = {}
         self._rerun_serve: set[str] = set()
         self._rerun_intake: set[str] = set()
+        self._queued_by_intake: set[str] = set()
         self._lock = threading.Lock()
         self._draining = threading.Event()
         self._card_at = 0.0
@@ -1174,7 +1228,12 @@ class Bridge:
             return False
         if self._run is run_prompt:
             if program.id == "hermes":
-                return bool(self._hermes_steer is not None and self._probe_steer and self._probe_steer(binary))
+                if self._hermes_steer is None or not self._probe_steer:
+                    return False
+                probe_env = _launch_env()
+                if _accepts_kwarg(self._probe_steer, "environ"):
+                    return bool(self._probe_steer(binary, environ=probe_env))
+                return bool(self._probe_steer(binary))
             return True
         return _accepts_kwarg(self._run, "register_steer")
 
@@ -1363,6 +1422,12 @@ class Bridge:
                 if self._intake_workers.get(sid) is threading.current_thread():
                     self._intake_workers.pop(sid, None)
 
+    def _restore_pending(self, sid: str, metadata: dict, info: dict) -> None:
+        try:
+            self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": True}})
+        except MailboxError:
+            pass
+
     def _intake_once(self, session: dict, active: _ActiveTurn) -> None:
         """Adjudicate newly posted steers while ``active`` is executing for ``session``."""
         sid = str(session["id"])
@@ -1374,15 +1439,13 @@ class Bridge:
         try:
             messages = self.api.messages(sid)
         except MailboxError:
-            try:
-                self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": True}})
-            except MailboxError:
-                pass
+            self._restore_pending(sid, metadata, info)
             raise
 
         if active.can_steer and not active.closing:
             active.ready.wait(timeout=5.0)
 
+        has_queued_work = False
         for idx, message in enumerate(messages):
             msg_id = str(message.get("id") or "")
             if not msg_id or msg_id == active.turn_id or msg_id in active.adjudicated:
@@ -1396,12 +1459,16 @@ class Bridge:
             steer_target = meta.get("steer") or ""
             if not steer_target:
                 # Plain queued prompt (e.g. from an older client): leave queued for _serve.
+                has_queued_work = True
                 active.adjudicated.add(msg_id)
                 continue
 
             delivered = False
+            unpromotable_fail = False
+            fail_why = ""
             fallback_why = ""
             steer_nonce = str(meta["nonce"])
+            need_deliver = False
             with active.lock:
                 if self.store.is_seen("geminus:" + steer_nonce):
                     active.adjudicated.add(msg_id)
@@ -1411,46 +1478,94 @@ class Bridge:
                 elif not active.can_steer or active.deliver is None:
                     fallback_why = "one-shot mode; cannot steer"
                 else:
-                    outcome = active.deliver(message["content"])
-                    if isinstance(outcome, tuple):
-                        ok_deliver, why_deliver = bool(outcome[0]), str(outcome[1] or "")
+                    need_deliver = True
+
+            if need_deliver:
+                with active.delivery_lock:
+                    with active.lock:
+                        already_seen = self.store.is_seen("geminus:" + steer_nonce)
+                        deliver_fn = (
+                            active.deliver
+                            if (not active.closing and self._active_turns.get(sid) is active and active.turn_nonce == steer_target)
+                            else None
+                        )
+                    if already_seen:
+                        active.adjudicated.add(msg_id)
+                        continue
+                    if deliver_fn is None:
+                        ok_deliver, why_deliver, safe_promote = False, "the target turn already finished", True
                     else:
-                        ok_deliver, why_deliver = bool(outcome), ""
-                    if ok_deliver:
-                        self.store.mark_seen("geminus:" + steer_nonce)
-                        if hasattr(self.store, "set_meta"):
-                            self.store.set_meta("geminus_steered:" + steer_nonce, msg_id)
-                        delivered = True
-                    else:
-                        low_why = why_deliver.lower()
-                        if "finish" in low_why or "not running" in low_why:
-                            fallback_why = "turn ended before steer"
+                        ok_deliver, why_deliver, safe_promote = _unpack_deliver_outcome(deliver_fn(message["content"]))
+                    with active.lock:
+                        if self.store.is_seen("geminus:" + steer_nonce):
+                            active.adjudicated.add(msg_id)
+                            continue
+                        if ok_deliver:
+                            if hasattr(self.store, "mark_steered"):
+                                self.store.mark_steered(steer_nonce, msg_id)
+                            else:
+                                self.store.mark_seen("geminus:" + steer_nonce)
+                                if hasattr(self.store, "set_meta"):
+                                    self.store.set_meta("geminus_steered:" + steer_nonce, msg_id)
+                            delivered = True
+                        elif not safe_promote:
+                            fail_why = why_deliver or "active turn rejected steer; not queued to avoid duplicate run"
+                            if hasattr(self.store, "mark_steer_failed"):
+                                self.store.mark_steer_failed(steer_nonce, fail_why)
+                            else:
+                                self.store.mark_seen("geminus:" + steer_nonce)
+                            unpromotable_fail = True
                         else:
-                            fallback_why = "active turn rejected steer"
+                            low_why = why_deliver.lower()
+                            if "finish" in low_why or "not running" in low_why:
+                                fallback_why = "turn ended before steer"
+                            else:
+                                fallback_why = "active turn rejected steer"
 
             active.adjudicated.add(msg_id)
             if delivered:
                 self._state(sid, message, "steered", delivery="steered")
                 log.info("geminus: steered %s into running turn %s of %s", msg_id, active.turn_id, sid)
+            elif unpromotable_fail:
+                self._state(sid, message, "failed", fail_why)
+                log.warning("geminus: steer %s of %s failed without promotion (%s)", msg_id, sid, fail_why)
             else:
+                has_queued_work = True
                 self._state(sid, message, "queued", fallback_why, delivery="queued")
                 log.info("geminus: steer %s of %s queued as next turn (%s)", msg_id, sid, fallback_why)
 
+        if has_queued_work:
+            with self._lock:
+                self._queued_by_intake.add(sid)
+                self._rerun_serve.add(sid)
+            if self._draining.is_set():
+                self._restore_pending(sid, metadata, info)
+
     def _serve(self, session: dict) -> None:
         sid = str(session["id"])
+        raw_meta = session.get("metadata")
+        metadata: dict = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        raw_info = metadata.get(KIND)
+        info: dict = dict(raw_info) if isinstance(raw_info, dict) else {}
         try:
             while not self._draining.is_set():
                 ran = self._serve_once(session)
                 if ran and not self._draining.is_set():
                     continue
+                need_restore_pending = False
                 with self._lock:
                     if not self._draining.is_set() and sid in self._rerun_serve:
                         self._rerun_serve.discard(sid)
                         continue
+                    if self._draining.is_set() and (sid in self._rerun_serve or sid in self._queued_by_intake):
+                        need_restore_pending = True
                     self._rerun_serve.discard(sid)
+                    self._queued_by_intake.discard(sid)
                     if self._workers.get(sid) is threading.current_thread():
                         self._workers.pop(sid, None)
-                    break
+                if need_restore_pending:
+                    self._restore_pending(sid, metadata, info)
+                break
         except MailboxError as exc:
             log.warning("geminus: conversation %s stopped: %s", sid, exc)
         except Exception:
@@ -1475,12 +1590,11 @@ class Bridge:
         self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": False}})
         try:
             messages = self.api.messages(sid)
+            with self._lock:
+                self._queued_by_intake.discard(sid)
             self._reconcile_orphaned_running(sid, messages)
         except MailboxError:
-            try:
-                self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": True}})
-            except MailboxError:
-                pass
+            self._restore_pending(sid, metadata, info)
             raise
         self._clear_session_running(sid)
         ran = False
@@ -1488,24 +1602,23 @@ class Bridge:
         for idx in range(initial_count):
             message = messages[idx]
             if self._draining.is_set():
-                if self._runnable(sid, info, message, messages[:idx]):
-                    try:
-                        self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": True}})
-                    except MailboxError:
-                        pass
+                with self._lock:
+                    has_queued = sid in self._rerun_serve or sid in self._queued_by_intake
+                    self._rerun_serve.discard(sid)
+                    self._queued_by_intake.discard(sid)
+                if has_queued or any(self._runnable(sid, info, messages[j], messages[:j]) for j in range(idx, initial_count)):
+                    self._restore_pending(sid, metadata, info)
                 return False
             if self._runnable(sid, info, message, messages[:idx]):
                 self._turn(sid, info, message, messages)
                 ran = True
-        if self._draining.is_set() and ran:
+        if self._draining.is_set():
             with self._lock:
-                has_rerun = sid in self._rerun_serve
+                has_rerun = sid in self._rerun_serve or sid in self._queued_by_intake
                 self._rerun_serve.discard(sid)
+                self._queued_by_intake.discard(sid)
             if has_rerun:
-                try:
-                    self.api.set_session_metadata(sid, {**metadata, KIND: {**info, "pending": True}})
-                except MailboxError:
-                    pass
+                self._restore_pending(sid, metadata, info)
         return ran and not self._draining.is_set()
 
     def _reconcile_orphaned_running(self, sid: str, messages: list[dict]) -> int:
@@ -1551,10 +1664,16 @@ class Bridge:
             nonce = meta.get("nonce")
             if not turn_id or not isinstance(nonce, str):
                 continue
-            if meta.get("state") in (None, "queued") and hasattr(self.store, "get_meta") and self.store.get_meta("geminus_steered:" + nonce):
-                self._state(sid, message, "steered", delivery="steered", raise_on_error=True)
-                reconciled += 1
-                continue
+            if meta.get("state") in (None, "queued") and hasattr(self.store, "get_meta"):
+                if self.store.get_meta("geminus_steered:" + nonce):
+                    self._state(sid, message, "steered", delivery="steered", raise_on_error=True)
+                    reconciled += 1
+                    continue
+                failed_why = self.store.get_meta("geminus_steer_failed:" + nonce)
+                if failed_why:
+                    self._state(sid, message, "failed", failed_why, raise_on_error=True)
+                    reconciled += 1
+                    continue
             if meta.get("state") != "running" or not self.store.is_seen("geminus:" + nonce):
                 continue
             if turn_id in final_outputs:
@@ -1613,9 +1732,18 @@ class Bridge:
             if type(esent) is not int or not isinstance(econtent, str):
                 continue
             emodel, eeffort, emode = emeta.get("model", ""), emeta.get("effort", ""), emeta.get("mode", "")
-            esteer = emeta.get("steer") or ""
+            if (
+                not valid_setting("model", emodel)
+                or not valid_setting("effort", eeffort)
+                or not valid_setting("mode", emode)
+            ):
+                continue
+            esteer_raw = emeta.get("steer")
+            if esteer_raw is not None and not isinstance(esteer_raw, str):
+                continue
+            esteer = esteer_raw or ""
             if esteer:
-                if not valid_steer_target(esteer):
+                if not valid_steer_target(esteer) or esteer == target_nonce:
                     continue
                 elabel = steer_label(
                     sid, self.cfg.me, str(info.get("harness") or ""), author, target_nonce, esteer,
@@ -1857,6 +1985,7 @@ class Bridge:
             meta = (other.get("metadata") or {}).get(KIND)
             if (isinstance(meta, dict) and meta.get("role") == "prompt"
                     and meta.get("state") not in ("steered", "refused")
+                    and not (meta.get("steer") and meta.get("state") == "failed" and meta.get("delivery") != "queued")
                     and other.get("peer_id") == message.get("peer_id")):
                 earlier.append(meta)
         ever = {name: any(isinstance(m.get(name), str) and m.get(name) for m in earlier) for name in asked}
@@ -1896,7 +2025,7 @@ class Bridge:
         tune = tuple(harness.tuning(asked["model"], asked["effort"]))
         native = self._native(sid, messages)
 
-        use_stream_json = (self._run is run_prompt) and probe_stream_json(harness.id, binary, env=shell_env())
+        use_stream_json = (self._run is run_prompt) and probe_stream_json(harness.id, binary, env=_launch_env())
         run_takes_steer = _accepts_kwarg(self._run, "register_steer")
 
         def run(known, text=message["content"], sink=emit, *, allow_stream: bool = True, allow_steer: bool = False):

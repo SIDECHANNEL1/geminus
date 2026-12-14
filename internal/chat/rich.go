@@ -194,10 +194,26 @@ func (a *App) attach(lv *live, lines <-chan string) {
 		return
 	}
 	if a.clawdEnabled() {
-		a.Out.line(a.Out.bold(clawdAppName) + a.Out.dim(" "+clawdDisplayVersion))
+		hdr := a.Out.bold(clawdAppName) + a.Out.dim(" "+clawdDisplayVersion)
+		a.Out.line(hdr)
+		lv.tagLine("init-greeting", hdr)
 		return
 	}
-	a.Out.line(a.Out.accent("◆ geminus") + a.Out.dim(" "+version.Version+" · "+who+" · "+where))
+	hdr := a.Out.accent("◆ geminus") + a.Out.dim(" "+version.Version+" · "+who+" · "+where)
+	a.Out.line(hdr)
+	lv.tagLine("init-greeting", hdr)
+}
+
+func (a *App) syncGreeting() {
+	if a.live == nil || a.live.banner != nil {
+		return
+	}
+	if a.clawdEnabled() {
+		a.live.replaceTaggedLine("init-greeting", a.Out.bold(clawdAppName)+a.Out.dim(" "+clawdDisplayVersion))
+		return
+	}
+	who, where := oneLine(a.Profile.Human), "Honcho workspace "+oneLine(a.Profile.Workspace)
+	a.live.replaceTaggedLine("init-greeting", a.Out.accent("◆ geminus")+a.Out.dim(" "+version.Version+" · "+who+" · "+where))
 }
 
 // sync shows the current state around the box.
@@ -294,20 +310,37 @@ func (a *App) loopLive() {
 			if line == "" || line == cancelled {
 				continue
 			}
-			if a.session != "" && len(a.waiting) > 0 && !isGeminusCommand(line) && a.pendingAsk == nil {
+			hadPendingAsk := a.pendingAsk != nil
+			prevSession := a.session
+			if a.session != "" && len(a.waiting) > 0 && !isGeminusCommand(line) && !hadPendingAsk {
 				a.refreshWaitingForInput()
+				if prevSession != "" && a.session == "" {
+					a.servicePendingAsk()
+					a.sync()
+					continue
+				}
 			}
+			newAskDuringRefresh := !hadPendingAsk && a.pendingAsk != nil
+			a.ignoreAskForLine = newAskDuringRefresh
 			a.echoPrompt(line)
-			orphanTag := a.pendingHeaderTag
 			a.skipPreSendPoll = true
 			err := a.handle(line)
 			a.skipPreSendPoll = false
+			a.ignoreAskForLine = false
+			orphanTag := a.pendingHeaderTag
 			a.pendingHeaderTag = ""
 			if err != nil {
-				if orphanTag != "" && a.live != nil && !a.clawdEnabled() {
-					a.live.replaceTaggedLine(orphanTag, a.formatPromptBanner("you"))
+				if orphanTag != "" && a.live != nil {
+					if a.clawdEnabled() {
+						a.live.removeTaggedLine(orphanTag)
+					} else {
+						a.live.replaceTaggedLine(orphanTag, a.formatPromptBanner("you"))
+					}
 				}
 				a.Out.line(a.Out.fail("✗ " + err.Error()))
+			}
+			if newAskDuringRefresh {
+				a.servicePendingAsk()
 			}
 			if a.restarting || a.switchToPeer != "" {
 				return
@@ -388,14 +421,18 @@ func isGeminusCommand(line string) bool {
 // echoPrompt puts what was entered into the transcript with a clear user
 // utterance boundary, and updates the sticky prompt header when it is a prompt.
 func (a *App) echoPrompt(text string) {
-	if a.pendingAsk != nil {
-		if _, ok := parseAskAnswerFor(text, a.pendingAsk.Choices); ok {
+	activeAsk := a.pendingAsk
+	if a.ignoreAskForLine {
+		activeAsk = nil
+	}
+	if activeAsk != nil {
+		if _, ok := parseAskAnswerFor(text, activeAsk.Choices); ok {
 			return
 		}
 	}
 	isPrompt := !isGeminusCommand(text)
 	steerTurn := 0
-	if isPrompt && a.pendingAsk == nil {
+	if isPrompt && activeAsk == nil {
 		_, _, steerTurn = a.runningTurn()
 	}
 	if a.live != nil && isPrompt {

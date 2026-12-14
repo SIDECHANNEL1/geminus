@@ -2,13 +2,58 @@ package chat
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/SIDECHANNEL1/geminus/internal/honcho/honchotest"
 	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
+
+func waitSignal(t *testing.T, term *vt, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s; terminal:\n%s", what, term.text())
+	}
+}
+
+func waitExit(t *testing.T, term *vt, done <-chan int) int {
+	t.Helper()
+	select {
+	case code := <-done:
+		return code
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for exit; terminal:\n%s", term.text())
+		return -1
+	}
+}
+
+func waitStoredMessages(t *testing.T, w *world, wantCount int) (string, []honchotest.Stored) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sessions := w.srv.Sessions()
+		if len(sessions) > 0 {
+			sid := sessions[0].ID
+			msgs := w.srv.Messages(sid)
+			if len(msgs) >= wantCount {
+				return sid, msgs
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	sessions := w.srv.Sessions()
+	if len(sessions) == 0 {
+		t.Fatalf("timed out waiting for %d stored messages: no session created", wantCount)
+	}
+	sid := sessions[0].ID
+	t.Fatalf("timed out waiting for %d stored messages in %s, got %d", wantCount, sid, len(w.srv.Messages(sid)))
+	return "", nil
+}
 
 type steerBridgeOpts struct {
 	canSteer  bool
@@ -91,23 +136,30 @@ func startSteerBridge(w *world, peer string, opts steerBridgeOpts) (turnsRun fun
 				continue
 			}
 			if opts.holdSteer != nil {
-				<-opts.holdSteer
+				select {
+				case <-opts.holdSteer:
+				case <-w.stop:
+					return
+				}
 			}
 			mu.Lock()
+			if seen[meta.Nonce] {
+				mu.Unlock()
+				continue
+			}
 			stillRunning := running != "" && running == meta.Steer
 			if stillRunning && opts.canSteer {
 				seen[meta.Nonce] = true
 				steers = append(steers, m.Content)
-				mu.Unlock()
 				meta.State = wire.StateSteered
 				meta.Delivery = wire.DeliverySteered
 				setMeta(sid, m.ID, meta)
+				mu.Unlock()
 				if opts.onSteered != nil {
 					opts.onSteered(m.Content)
 				}
 				continue
 			}
-			mu.Unlock()
 			meta.Delivery = wire.DeliveryQueued
 			if !stillRunning {
 				meta.Detail = "turn already ended"
@@ -115,6 +167,7 @@ func startSteerBridge(w *world, peer string, opts steerBridgeOpts) (turnsRun fun
 				meta.Detail = "one-shot mode; cannot steer"
 			}
 			setMeta(sid, m.ID, meta)
+			mu.Unlock()
 		}
 	}
 
@@ -197,25 +250,36 @@ func startSteerBridge(w *world, peer string, opts steerBridgeOpts) (turnsRun fun
 						continue
 					}
 					mu.Lock()
+					if seen[meta.Nonce] {
+						mu.Unlock()
+						continue
+					}
 					seen[meta.Nonce] = true
 					turnIndex := len(turns)
 					turns = append(turns, m.Content)
 					running = meta.Nonce
 					runID = m.ID
-					mu.Unlock()
-
 					if meta.Steer != "" {
 						meta.Delivery = wire.DeliveryQueued
 					}
 					meta.State = wire.StateRunning
 					setMeta(s.ID, m.ID, meta)
+					mu.Unlock()
 
 					if turnIndex == 0 {
 						if opts.onTurn1 != nil {
 							opts.onTurn1()
 						}
 						if opts.holdTurn1 != nil {
-							<-opts.holdTurn1
+							select {
+							case <-opts.holdTurn1:
+							case <-w.stop:
+								mu.Lock()
+								running = ""
+								runID = ""
+								mu.Unlock()
+								return
+							}
 						}
 					}
 
@@ -267,22 +331,18 @@ func TestLiveTypingDuringRunningTurnSendsSignedSteerAndDeliversIntoActiveTurn(t 
 		onTurn1:   func() { once.Do(func() { close(turn1Running) }) },
 	})
 
-	term, typed, done := w.onTerminal(t, "persona", "sibyl")
+	term, typed, done := w.onTerminal(t, "persona", "sibyl", "--no-clawd")
 	term.waitFor(t, "◆ geminus", "sibyl ─╮")
 
 	typed("investigate bug\r")
-	<-turn1Running
+	waitSignal(t, term, turn1Running, "turn 1 to start")
 	term.waitFor(t, "is working…")
 
 	// Typing while turn 1 is running must emit a signed steer bound to turn 1's nonce.
 	typed("check parser.go too\r")
-	term.waitFor(t, "── you · steering turn 1 ─", "❯ check parser.go too", "steering turn 1")
+	term.waitFor(t, "── you · steering turn 1 ─", "❯ check parser.go too", "is working… 0s · steering turn 1")
 
-	sid := w.srv.Sessions()[0].ID
-	msgs := w.srv.Messages(sid)
-	if len(msgs) < 2 {
-		t.Fatalf("expected at least 2 messages in session, got %d", len(msgs))
-	}
+	sid, msgs := waitStoredMessages(t, w, 2)
 	var turn1Meta, steerMeta wire.Message
 	raw0, _ := json.Marshal(msgs[0].Metadata[wire.Kind])
 	raw1, _ := json.Marshal(msgs[1].Metadata[wire.Kind])
@@ -317,7 +377,7 @@ func TestLiveTypingDuringRunningTurnSendsSignedSteerAndDeliversIntoActiveTurn(t 
 	term.waitFor(t, "echo: investigate bug [steered: check parser.go too]")
 
 	typed("\x03", "\x03")
-	if code := <-done; code != 0 {
+	if code := waitExit(t, term, done); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	if got := turnsRun(); len(got) != 1 || got[0] != "investigate bug" {
@@ -347,15 +407,15 @@ func TestLiveSteerFallbackPromotesToQueuedNextTurnVisibly(t *testing.T) {
 		onTurn1:   func() { once.Do(func() { close(turn1Running) }) },
 	})
 
-	term, typed, done := w.onTerminal(t, "persona", "sibyl")
+	term, typed, done := w.onTerminal(t, "persona", "sibyl", "--no-clawd")
 	term.waitFor(t, "◆ geminus", "sibyl ─╮")
 
 	typed("audit auth\r")
-	<-turn1Running
+	waitSignal(t, term, turn1Running, "turn 1 to start")
 	term.waitFor(t, "is working…")
 
 	typed("summarize findings\r")
-	term.waitFor(t, "── you · steering turn 1 ─", "❯ summarize findings", "steering turn 1")
+	term.waitFor(t, "── you · steering turn 1 ─", "❯ summarize findings", "is working… 0s · steering turn 1")
 
 	// Bridge cannot steer one-shot adapter: fallback must fit on one line without mid-word wrapping,
 	// header must flip from steering turn 1 to queued after turn 1, and activity line must say queued after this turn.
@@ -371,7 +431,7 @@ func TestLiveSteerFallbackPromotesToQueuedNextTurnVisibly(t *testing.T) {
 	term.waitFor(t, "echo: audit auth", "echo: summarize findings")
 
 	typed("\x03", "\x03")
-	if code := <-done; code != 0 {
+	if code := waitExit(t, term, done); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	if got := steersGot(); len(got) != 0 {
@@ -404,22 +464,18 @@ func TestTwoQuickLinesDuringRunningTurnStayOrderedAndBoundToRunningTurn(t *testi
 		onTurn1:   func() { once.Do(func() { close(turn1Running) }) },
 	})
 
-	term, typed, done := w.onTerminal(t, "persona", "sibyl")
+	term, typed, done := w.onTerminal(t, "persona", "sibyl", "--no-clawd")
 	term.waitFor(t, "◆ geminus", "sibyl ─╮")
 
 	typed("implement parser\r")
-	<-turn1Running
+	waitSignal(t, term, turn1Running, "turn 1 to start")
 	term.waitFor(t, "is working…")
 
 	typed("handle EOF\r")
 	typed("preserve line numbers\r")
 	term.waitFor(t, "❯ handle EOF", "❯ preserve line numbers", "steering turn 1 (2)")
 
-	sid := w.srv.Sessions()[0].ID
-	msgs := w.srv.Messages(sid)
-	if len(msgs) < 3 {
-		t.Fatalf("expected 3 messages, got %d", len(msgs))
-	}
+	_, msgs := waitStoredMessages(t, w, 3)
 	var m0, m1, m2 wire.Message
 	for i, dst := range []*wire.Message{&m0, &m1, &m2} {
 		raw, _ := json.Marshal(msgs[i].Metadata[wire.Kind])
@@ -434,11 +490,16 @@ func TestTwoQuickLinesDuringRunningTurnStayOrderedAndBoundToRunningTurn(t *testi
 	for len(steersGot()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	if got := steersGot(); len(got) < 2 {
+		t.Fatalf("timed out waiting for 2 live steers before turn end; got %v\n%s", got, term.text())
+	}
 	close(finishTurn1)
 	term.waitFor(t, "echo: implement parser [steered: handle EOF; preserve line numbers]")
 
 	typed("\x03", "\x03")
-	<-done
+	if code := waitExit(t, term, done); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
 	if got := turnsRun(); len(got) != 1 {
 		t.Fatalf("turns executed = %v, want 1", got)
 	}
@@ -456,27 +517,27 @@ func TestNewClientAgainstOldBridgeRefusesSteerVisiblyWithUpgradeHint(t *testing.
 	w.answer = func(_, _, prompt string) ([]string, bool) {
 		if prompt == "long turn" {
 			once.Do(func() { close(turn1Running) })
-			<-finishTurn1
+			select {
+			case <-finishTurn1:
+			case <-w.stop:
+				return nil, true
+			}
 		}
 		return []string{"echo: " + prompt}, true
 	}
 
-	term, typed, done := w.onTerminal(t, "persona", "sibyl")
+	term, typed, done := w.onTerminal(t, "persona", "sibyl", "--no-clawd")
 	term.waitFor(t, "◆ geminus", "sibyl ─╮")
 
 	typed("long turn\r")
-	<-turn1Running
+	waitSignal(t, term, turn1Running, "turn 1 to start")
 	term.waitFor(t, "is working…")
 
 	typed("mid-turn note\r")
 	term.waitFor(t, "── you · steering turn 1 ─", "❯ mid-turn note")
 
 	// Wait until the steer prompt is persisted in Honcho before letting turn 1 finish.
-	sid := w.srv.Sessions()[0].ID
-	deadline := time.Now().Add(5 * time.Second)
-	for len(w.srv.Messages(sid)) < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitStoredMessages(t, w, 2)
 	close(finishTurn1)
 
 	term.waitFor(t,
@@ -485,7 +546,9 @@ func TestNewClientAgainstOldBridgeRefusesSteerVisiblyWithUpgradeHint(t *testing.
 		"older geminish",
 	)
 	typed("\x03", "\x03")
-	<-done
+	if code := waitExit(t, term, done); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
 
 	w.mu.Lock()
 	ran := append([]string(nil), w.ran...)
@@ -551,7 +614,7 @@ func TestResumeReconstructsSteeredAndQueuedFallbackHistoryWithoutUnsignedWarning
 	}
 	w.srv.Append(sid, "sibyl", out2, map[string]any{wire.Kind: o2})
 
-	w.talk([]string{"persona", "sibyl", "--continue"})
+	w.talk([]string{"persona", "sibyl", "--continue", "--no-clawd"})
 	w.expect(
 		"you: first turn",
 		"you (steered turn 1): add benchmarks",
@@ -560,4 +623,313 @@ func TestResumeReconstructsSteeredAndQueuedFallbackHistoryWithoutUnsignedWarning
 		"changelog written",
 	)
 	w.expectNot("not signed", "not answered yet")
+}
+
+func TestPreSendRefreshInstallingNewAskDoesNotConsumeSubmittedLine(t *testing.T) {
+	w := newWorld(t)
+	w.mu.Lock()
+	w.offline["sibyl"] = true
+	w.mu.Unlock()
+	publishSteerCard(w, "sibyl", true)
+	w.newApp()
+	// Disable background Watch ticks so pre-send refreshWaitingForInput is guaranteed
+	// to be the exact call that discovers the newly posted RoleAsk when "y" is submitted.
+	w.app.Watch = time.Hour
+
+	turn1Running := make(chan struct{})
+	finishTurn1 := make(chan struct{})
+	var once sync.Once
+	startSteerBridge(w, "sibyl", steerBridgeOpts{
+		canSteer:  true,
+		holdTurn1: finishTurn1,
+		onTurn1:   func() { once.Do(func() { close(turn1Running) }) },
+	})
+
+	term, typed, done := w.onTerminal(t, "persona", "sibyl", "--no-clawd")
+	term.waitFor(t, "◆ geminus", "sibyl ─╮")
+
+	typed("run deploy\r")
+	waitSignal(t, term, turn1Running, "turn 1 to start")
+
+	sid, msgs := waitStoredMessages(t, w, 1)
+	turnID := msgs[0].ID
+	var turn1Meta wire.Message
+	raw0, _ := json.Marshal(msgs[0].Metadata[wire.Kind])
+	_ = json.Unmarshal(raw0, &turn1Meta)
+
+	askChoicesList := []string{"allow", "deny"}
+	askMeta := wire.Message{
+		V:       1,
+		Role:    wire.RoleAsk,
+		Turn:    turnID,
+		Request: "req-1",
+		Tool:    "Bash",
+		Choices: askChoicesList,
+		TS:      now.Unix(),
+	}
+	askQ := "Allow rm -rf /tmp/staging?"
+	askMeta.Sig = wire.Sign(
+		w.prof.Secret,
+		askQ,
+		wire.AskLabel(sid, turnID, askMeta.Request, askQ, strings.Join(askChoicesList, ",")),
+		askMeta.TS,
+	)
+	w.srv.Append(sid, "sibyl", askQ, map[string]any{wire.Kind: askMeta})
+
+	// Submit "y": refreshWaitingForInput discovers the unshown ask, must NOT consume "y" as "allow",
+	// sends "y" as a steer bound to turn 1, and then opens the permission picker for the new ask.
+	typed("y\r")
+	_, afterMsgs := waitStoredMessages(t, w, 3)
+	foundSteerY := false
+	for _, m := range afterMsgs {
+		var meta wire.Message
+		raw, _ := json.Marshal(m.Metadata[wire.Kind])
+		_ = json.Unmarshal(raw, &meta)
+		if meta.Role == wire.RoleAnswer {
+			t.Fatalf("submitted line %q was consumed as a permission answer: %+v", m.Content, meta)
+		}
+		if meta.Role == wire.RolePrompt && m.Content == "y" && meta.Steer == turn1Meta.Nonce {
+			foundSteerY = true
+		}
+	}
+	if !foundSteerY {
+		t.Fatalf("expected submitted \"y\" to be stored as a steer bound to %q; messages=%+v", turn1Meta.Nonce, afterMsgs)
+	}
+	term.waitFor(t, "Permission · sibyl [Bash]")
+
+	// Dismiss the open permission menu, release turn 1, and exit cleanly.
+	typed("\x1b")
+	term.waitGone(t, "Permission · sibyl [Bash]")
+	close(finishTurn1)
+	typed("\x03", "\x03")
+	if code := waitExit(t, term, done); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+}
+
+func TestClawdPreStorageSendFailureClearsSteeringSubtitle(t *testing.T) {
+	w := newWorld(t)
+	w.mu.Lock()
+	w.offline["sibyl"] = true
+	w.mu.Unlock()
+	publishSteerCard(w, "sibyl", true)
+	w.newApp()
+
+	var clockMu sync.Mutex
+	curNow := now
+	w.app.Now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	turn1Running := make(chan struct{})
+	finishTurn1 := make(chan struct{})
+	var once sync.Once
+	startSteerBridge(w, "sibyl", steerBridgeOpts{
+		canSteer:  true,
+		holdTurn1: finishTurn1,
+		onTurn1:   func() { once.Do(func() { close(turn1Running) }) },
+	})
+
+	term, typed, done := w.onTerminal(t, "persona", "sibyl", "--clawd")
+	term.waitFor(t, "Claude Code")
+
+	typed("start task\r")
+	waitSignal(t, term, turn1Running, "turn 1 to start")
+	waitStoredMessages(t, w, 1)
+	clockMu.Lock()
+	curNow = now.Add(4 * time.Second)
+	clockMu.Unlock()
+	// "Cogitating…" only renders once the client has polled StateRunning for turn 1.
+	term.waitFor(t, "Cogitating…")
+
+	// Break Honcho before submitting a steer so Honcho.Post fails pre-storage.
+	w.srv.Close()
+	typed("steer while offline\r")
+	term.waitFor(t, "✗ nothing was sent")
+	term.waitGone(t, "steering turn 1")
+
+	close(finishTurn1)
+	typed("\x03", "\x03")
+	_ = waitExit(t, term, done)
+}
+
+func TestSteerTurnOrderOutOfWindowReceiptsResumedTagAndLineModeLetGo(t *testing.T) {
+	w := newWorld(t)
+	w.mu.Lock()
+	w.offline["sibyl"] = true
+	w.mu.Unlock()
+	publishSteerCard(w, "sibyl", true)
+	w.newApp()
+
+	a := w.app
+	if err := a.loadDirectory(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.start("sibyl", "hermes"); err != nil {
+		t.Fatal(err)
+	}
+
+	sid := "geminus-sibyl-20261214-edge"
+	sess := wire.SealSession(w.prof.Secret, sid, wire.Session{
+		V: 1, Human: "h1karu", Persona: "sibyl", Harness: "hermes",
+		Title: "edge cases", Updated: now.Unix(),
+	})
+	if err := a.Honcho.CreateSession(a.ctx, sid, wire.SessionMetadata(sess), "h1karu", "sibyl"); err != nil {
+		t.Fatal(err)
+	}
+	a.session = sid
+	ts := now.Unix()
+
+	// 1. Storage-order fallback turn numbering: steer S stored BEFORE remote plain prompt B.
+	n1 := "nonce-e1"
+	m1 := wire.Message{
+		V: 1, Role: wire.RolePrompt, Nonce: n1, TS: ts, State: wire.StateRunning,
+		Sig: wire.Sign(w.prof.Secret, "turn 1", wire.PromptLabel(sid, "sibyl", "hermes", "h1karu", n1, "", wire.Tuning{}), ts),
+	}
+	id1 := w.srv.Append(sid, "h1karu", "turn 1", map[string]any{wire.Kind: m1})
+
+	ns := "nonce-es"
+	ms := wire.Message{
+		V: 1, Role: wire.RolePrompt, Nonce: ns, Steer: n1, TS: ts + 1, State: wire.StateQueued,
+		Sig: wire.Sign(w.prof.Secret, "steer S", wire.SteerLabel(sid, "sibyl", "hermes", "h1karu", ns, n1, "", wire.Tuning{}), ts+1),
+	}
+	idS := w.srv.Append(sid, "h1karu", "steer S", map[string]any{wire.Kind: ms})
+
+	nb := "nonce-eb"
+	mb := wire.Message{
+		V: 1, Role: wire.RolePrompt, Nonce: nb, TS: ts + 2, State: wire.StateQueued,
+		Sig: wire.Sign(w.prof.Secret, "prompt B", wire.PromptLabel(sid, "sibyl", "hermes", "h1karu", nb, "", wire.Tuning{}), ts+2),
+	}
+	idB := w.srv.Append(sid, "h1karu", "prompt B", map[string]any{wire.Kind: mb})
+
+	// First poll sees S unadjudicated and B as a plain prompt.
+	if _, _, err := a.poll(""); err != nil {
+		t.Fatal(err)
+	}
+	// Now bridge confirms S fell back to queued after turn 1.
+	ms.Delivery = wire.DeliveryQueued
+	ms.Detail = "one-shot mode; cannot steer"
+	w.srv.SetMetadata(sid, idS, map[string]any{wire.Kind: ms})
+	if _, _, err := a.poll(""); err != nil {
+		t.Fatal(err)
+	}
+	if a.turnNum[id1] != 1 || a.turnNum[idS] != 2 || a.turnNum[idB] != 3 {
+		t.Fatalf("turn numbers out of storage order: m1=%d S=%d B=%d (order=%v)",
+			a.turnNum[id1], a.turnNum[idS], a.turnNum[idB], a.turnOrder)
+	}
+
+	// 2. Resumed unadjudicated steer registers steerHeaderTag so subsequent adjudication updates header.
+	sid2 := "geminus-sibyl-20261214-resumetag"
+	sess2 := wire.SealSession(w.prof.Secret, sid2, wire.Session{
+		V: 1, Human: "h1karu", Persona: "sibyl", Harness: "hermes",
+		Title: "resume tag", Updated: now.Unix() + 10,
+	})
+	if err := a.Honcho.CreateSession(a.ctx, sid2, wire.SessionMetadata(sess2), "h1karu", "sibyl"); err != nil {
+		t.Fatal(err)
+	}
+	r1 := wire.Message{
+		V: 1, Role: wire.RolePrompt, Nonce: "nonce-rt1", TS: ts, State: wire.StateRunning,
+		Sig: wire.Sign(w.prof.Secret, "active turn", wire.PromptLabel(sid2, "sibyl", "hermes", "h1karu", "nonce-rt1", "", wire.Tuning{}), ts),
+	}
+	rt1ID := w.srv.Append(sid2, "h1karu", "active turn", map[string]any{wire.Kind: r1})
+	rs := wire.Message{
+		V: 1, Role: wire.RolePrompt, Nonce: "nonce-rts", Steer: "nonce-rt1", TS: ts + 1, State: wire.StateQueued,
+		Sig: wire.Sign(w.prof.Secret, "pending steer", wire.SteerLabel(sid2, "sibyl", "hermes", "h1karu", "nonce-rts", "nonce-rt1", "", wire.Tuning{}), ts+1),
+	}
+	rtsID := w.srv.Append(sid2, "h1karu", "pending steer", map[string]any{wire.Kind: rs})
+
+	vtTerm := newVT(80, 24)
+	lv := newLiveWith(vtTerm, 80, 24, palette{On: false}, func() time.Time { return now }, nil, false)
+	a.attach(lv, make(chan string))
+	if err := a.resume(sid2); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(vtTerm.text(), "── you · steering turn 1") {
+		t.Fatalf("expected resumed steering header:\n%s", vtTerm.text())
+	}
+
+	// Now push rtsID outside Latest(..., 50) by appending 55 output chunks while marking rtsID steered!
+	rs.State = wire.StateSteered
+	rs.Delivery = wire.DeliverySteered
+	w.srv.SetMetadata(sid2, rtsID, map[string]any{wire.Kind: rs})
+	for seq := 1; seq <= 55; seq++ {
+		final := seq == 55
+		chunk := fmt.Sprintf("chunk %d\n", seq)
+		om := wire.Message{
+			V: 1, Role: wire.RoleOutput, Turn: rt1ID, Seq: seq, Final: final, OK: true, Native: "s2", TS: ts + 2 + int64(seq),
+			Sig: wire.Sign(w.prof.Secret, chunk, wire.OutputLabel(sid2, rt1ID, seq, final, true, "s2"), ts+2+int64(seq)),
+		}
+		w.srv.Append(sid2, "sibyl", chunk, map[string]any{wire.Kind: om})
+	}
+	r1.State = wire.StateDone
+	w.srv.SetMetadata(sid2, rt1ID, map[string]any{wire.Kind: r1})
+
+	if _, _, err := a.poll(""); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.waiting) != 0 {
+		t.Fatalf("expected waiting map cleared via backward paging, still waiting: %v", a.waiting)
+	}
+	if a.steerHeaderTag[rtsID] == "" {
+		t.Fatal("expected steerHeaderTag registered for resumed pending steer")
+	}
+	// Scroll up or inspect live transcript lines to confirm header tag updated from steering to steered.
+	lv.mu.Lock()
+	var headerTexts []string
+	for _, entry := range lv.lines {
+		if entry.tag == a.steerHeaderTag[rtsID] {
+			headerTexts = append(headerTexts, entry.text)
+		}
+	}
+	lv.mu.Unlock()
+	if len(headerTexts) != 1 || !strings.Contains(headerTexts[0], "steered turn 1") {
+		t.Fatalf("resumed steer header did not update to steered turn 1: %v", headerTexts)
+	}
+
+	// 3. Line-mode pre-send refresh seeing DetailNoDirectory calls letGo() and stops before empty-session Post.
+	w.newApp()
+	a2 := w.app
+	if err := a2.loadDirectory(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a2.start("sibyl", "hermes"); err != nil {
+		t.Fatal(err)
+	}
+	sid3 := "geminus-sibyl-20261214-nodir"
+	a2.cwd = "does-not-exist"
+	sess3 := wire.SealSession(w.prof.Secret, sid3, wire.Session{
+		V: 1, Human: "h1karu", Persona: "sibyl", Harness: "hermes",
+		CWD: "does-not-exist", Title: "no dir", Updated: now.Unix() + 20,
+	})
+	if err := a2.Honcho.CreateSession(a2.ctx, sid3, wire.SessionMetadata(sess3), "h1karu", "sibyl"); err != nil {
+		t.Fatal(err)
+	}
+	a2.session = sid3
+	ndPrompt := wire.Message{
+		V: 1, Role: wire.RolePrompt, Nonce: "nonce-nd1", TS: ts, State: wire.StateFailed, Detail: wire.DetailNoDirectory,
+		Sig: wire.Sign(w.prof.Secret, "first", wire.PromptLabel(sid3, "sibyl", "hermes", "h1karu", "nonce-nd1", "does-not-exist", wire.Tuning{}), ts),
+	}
+	ndID := w.srv.Append(sid3, "h1karu", "first", map[string]any{wire.Kind: ndPrompt})
+	ndOutText := "The working directory does-not-exist does not exist on sibyl."
+	ndOut := wire.Message{
+		V: 1, Role: wire.RoleOutput, Turn: ndID, Seq: 1, Final: true, OK: false, TS: ts + 1,
+		Sig: wire.Sign(w.prof.Secret, ndOutText, wire.OutputLabel(sid3, ndID, 1, true, false, ""), ts+1),
+	}
+	w.srv.Append(sid3, "sibyl", ndOutText, map[string]any{wire.Kind: ndOut})
+	a2.shown = map[string]bool{ndID: true}
+	a2.waiting = map[string]bool{ndID: true}
+	a2.state = map[string]string{ndID: wire.StateQueued}
+
+	sessionsBefore := len(w.srv.Sessions())
+	if err := a2.say("follow-up after ctrl-c"); err != nil {
+		t.Fatalf("say after no-directory letGo returned unexpected error: %v", err)
+	}
+	if a2.session != "" || a2.cwd != "" {
+		t.Fatalf("expected letGo to clear session and cwd; got session=%q cwd=%q", a2.session, a2.cwd)
+	}
+	if got := len(w.srv.Sessions()); got != sessionsBefore {
+		t.Fatalf("say created %d extra sessions after letGo", got-sessionsBefore)
+	}
 }

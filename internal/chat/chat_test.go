@@ -202,6 +202,11 @@ func (w *world) bridge(persona string) {
 				pieces, ok := []string{"echo: " + m.Content}, true
 				if answer != nil {
 					pieces, ok = answer(persona, harness, m.Content)
+					select {
+					case <-w.stop:
+						return
+					default:
+					}
 				}
 				for i, piece := range pieces {
 					final := i == len(pieces)-1

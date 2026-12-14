@@ -293,17 +293,25 @@ func (c *Client) Messages(ctx context.Context, session string) ([]Message, error
 // Latest returns the newest n messages of a session, oldest first. Watching
 // a turn only needs these, however long the conversation is.
 func (c *Client) Latest(ctx context.Context, session string, n int) ([]Message, error) {
+	items, _, err := c.LatestPage(ctx, session, 1, n)
+	return items, err
+}
+
+// LatestPage returns one reverse-ordered page (1-indexed, size n) of a session's
+// newest messages in chronological (oldest-first) order, along with total pages.
+func (c *Client) LatestPage(ctx context.Context, session string, page, n int) ([]Message, int, error) {
 	var res struct {
 		Items []Message `json:"items"`
+		Pages int       `json:"pages"`
 	}
-	query := url.Values{"reverse": {"true"}, "page": {"1"}, "size": {fmt.Sprint(n)}}
+	query := url.Values{"reverse": {"true"}, "page": {fmt.Sprint(page)}, "size": {fmt.Sprint(n)}}
 	if err := c.call(ctx, http.MethodPost, []string{"sessions", session, "messages", "list"}, query, map[string]any{}, &res); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for i, j := 0, len(res.Items)-1; i < j; i, j = i+1, j-1 {
 		res.Items[i], res.Items[j] = res.Items[j], res.Items[i]
 	}
-	return res.Items, nil
+	return res.Items, res.Pages, nil
 }
 
 // Post stores one message and returns it as Honcho kept it.

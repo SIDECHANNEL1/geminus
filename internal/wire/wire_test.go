@@ -448,6 +448,10 @@ func TestNodeCardSteerCapabilityMustBeSignedInCaps(t *testing.T) {
 	if hint := SteerRefusalHint("mirai", unsigned, "the signature does not verify", false); !strings.Contains(hint, "older geminish") {
 		t.Errorf("SteerRefusalHint for older bridge = %q", hint)
 	}
+	edHint := SteerRefusalHint("mirai", unsigned, "the signature does not verify", true)
+	if !strings.Contains(edHint, MinEd25519BridgeVersion) || !strings.Contains(edHint, CapSteer) || !strings.Contains(edHint, "after the running turn finishes") {
+		t.Errorf("SteerRefusalHint for Ed25519 client on older bridge = %q", edHint)
+	}
 	if hint := SteerRefusalHint("mirai", got, "the target turn does not exist", false); hint != "" {
 		t.Errorf("SteerRefusalHint for steer-capable bridge = %q, want empty", hint)
 	}

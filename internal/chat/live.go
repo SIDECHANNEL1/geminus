@@ -178,6 +178,34 @@ func (l *live) replaceTaggedLine(tag, replacement string) bool {
 	return false
 }
 
+// removeTaggedLine deletes the transcript line identified by tag and redraws.
+func (l *live) removeTaggedLine(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.lines) - 1; i >= 0; i-- {
+		if l.lines[i].tag == tag {
+			w := l.width()
+			before := 0
+			if l.scroll > 0 {
+				before = l.wrappedCount(w)
+			}
+			l.lines = append(l.lines[:i], l.lines[i+1:]...)
+			if l.scroll > 0 {
+				after := l.wrappedCount(w)
+				if delta := before - after; delta > 0 {
+					l.scroll = max(0, l.scroll-delta)
+				}
+			}
+			l.draw()
+			return true
+		}
+	}
+	return false
+}
+
 // hasDraft reports whether the user currently has unsent text in the prompt box.
 func (l *live) hasDraft() bool {
 	l.mu.Lock()
@@ -706,7 +734,7 @@ func (l *live) key(k key) (line string, entered, quit bool) {
 		switch {
 		case !e.Empty():
 			e.Clear()
-		case asking:
+		case asking && l.v.ask != askBoxPrompt:
 			line, entered = cancelled, true
 		case l.now().Sub(l.interrupted) < quitWindow:
 			quit = true

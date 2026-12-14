@@ -3,6 +3,7 @@ package chat
 // Conversations: writing prompts into Honcho and showing what comes back.
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -64,6 +65,9 @@ func sessionInfo(s honcho.Session) (wire.Session, bool) {
 }
 
 func (a *App) resetTurnTracking() {
+	a.promptOrder = nil
+	a.inPromptOrder = map[string]bool{}
+	a.isTurn = map[string]bool{}
 	a.turnOrder = nil
 	a.turnNum = map[string]int{}
 	a.turnNonce = map[string]string{}
@@ -77,6 +81,12 @@ func (a *App) resetTurnTracking() {
 }
 
 func (a *App) ensureTurnTracking() {
+	if a.inPromptOrder == nil {
+		a.inPromptOrder = map[string]bool{}
+	}
+	if a.isTurn == nil {
+		a.isTurn = map[string]bool{}
+	}
 	if a.turnNum == nil {
 		a.turnNum = map[string]int{}
 	}
@@ -106,18 +116,99 @@ func (a *App) ensureTurnTracking() {
 	}
 }
 
+func (a *App) recomputeTurnNums() {
+	a.ensureTurnTracking()
+	a.turnOrder = a.turnOrder[:0]
+	for k := range a.turnNum {
+		delete(a.turnNum, k)
+	}
+	for _, id := range a.promptOrder {
+		if a.isTurn[id] {
+			a.turnOrder = append(a.turnOrder, id)
+			a.turnNum[id] = len(a.turnOrder)
+		}
+	}
+}
+
+func (a *App) recordPromptOrder(id string) {
+	a.ensureTurnTracking()
+	if id == "" || a.inPromptOrder[id] {
+		return
+	}
+	a.inPromptOrder[id] = true
+	a.promptOrder = append(a.promptOrder, id)
+}
+
+func (a *App) syncPromptOrderFromWindow(messages []honcho.Message) {
+	a.ensureTurnTracking()
+	var window []string
+	inWindow := map[string]bool{}
+	for _, m := range messages {
+		meta, ok := parseMeta(m)
+		if !ok || meta.Role != wire.RolePrompt || m.ID == "" {
+			continue
+		}
+		if !a.shown[m.ID] && !a.own(m, meta) {
+			continue
+		}
+		if !inWindow[m.ID] {
+			inWindow[m.ID] = true
+			window = append(window, m.ID)
+		}
+	}
+	if len(window) == 0 {
+		return
+	}
+	firstIdx := -1
+	for i, id := range a.promptOrder {
+		if inWindow[id] {
+			firstIdx = i
+			break
+		}
+	}
+	if firstIdx < 0 {
+		for _, id := range window {
+			a.recordPromptOrder(id)
+		}
+		a.recomputeTurnNums()
+		return
+	}
+	merged := make([]string, 0, len(a.promptOrder)+len(window))
+	seen := map[string]bool{}
+	for _, id := range a.promptOrder[:firstIdx] {
+		if !seen[id] {
+			seen[id] = true
+			merged = append(merged, id)
+		}
+	}
+	for _, id := range window {
+		if !seen[id] {
+			seen[id] = true
+			merged = append(merged, id)
+		}
+	}
+	for _, id := range a.promptOrder[firstIdx:] {
+		if !inWindow[id] && !seen[id] {
+			seen[id] = true
+			merged = append(merged, id)
+		}
+	}
+	a.promptOrder = merged
+	a.inPromptOrder = seen
+	a.recomputeTurnNums()
+}
+
 func (a *App) assignTurnNum(id string) int {
 	a.ensureTurnTracking()
 	if id == "" {
 		return 0
 	}
-	if n := a.turnNum[id]; n > 0 {
-		return n
+	a.recordPromptOrder(id)
+	if !a.isTurn[id] {
+		a.isTurn[id] = true
+		a.recomputeTurnNums()
 	}
-	a.turnOrder = append(a.turnOrder, id)
-	n := len(a.turnOrder)
-	a.turnNum[id] = n
-	return n
+	return a.turnNum[id]
 }
 
 func (a *App) recordPromptRecord(id, nonce, steerTarget, text string) {
@@ -125,6 +216,7 @@ func (a *App) recordPromptRecord(id, nonce, steerTarget, text string) {
 	if id == "" {
 		return
 	}
+	a.recordPromptOrder(id)
 	if text != "" {
 		a.turnPrompt[id] = text
 	}
@@ -214,6 +306,8 @@ func (a *App) updateSteerHeader(msgID, steerTarget, outcome string) {
 		status = "queued after " + target
 	case wire.StateRefused:
 		status = "refused steer for " + target
+	case wire.StateFailed:
+		status = "failed steer for " + target
 	default:
 		return
 	}
@@ -294,12 +388,17 @@ func (a *App) announceSteerFallback(steerTarget, detail string) {
 // say sends one prompt, word for word, and shows the answer as it arrives.
 func (a *App) say(text string) error {
 	hdrTag := a.pendingHeaderTag
-	a.pendingHeaderTag = ""
 	if a.cur == nil || a.harness == nil {
 		return errors.New("nothing was sent: pick a persona first (/persona)")
 	}
 	if a.tuning.Mode != "" && (!wire.ValidSetting("mode", a.tuning.Mode) || !a.harness.Takes("mode")) {
 		return errors.New("nothing was sent: host harness does not advertise this permission mode; /mode default resets it")
+	}
+	if !a.skipPreSendPoll && a.session != "" && len(a.waiting) > 0 {
+		a.refreshWaitingForInput()
+		if a.session == "" {
+			return nil
+		}
 	}
 	ctx, cancel := a.call()
 	defer cancel()
@@ -321,9 +420,6 @@ func (a *App) say(text string) error {
 	// Publish presence before posting the prompt so a resident bridge sees us
 	// attached immediately if the turn asks a permission question.
 	a.publishPresence(a.presenceSession != a.session)
-	if !a.skipPreSendPoll && a.session != "" && len(a.waiting) > 0 {
-		a.refreshWaitingForInput()
-	}
 	_, runningNonce, runningNum := a.runningTurn()
 	nonce, err := randomHex(16)
 	if err != nil {
@@ -341,6 +437,7 @@ func (a *App) say(text string) error {
 	if err != nil {
 		return fmt.Errorf("nothing was sent: %w", err)
 	}
+	a.pendingHeaderTag = ""
 	if a.shown == nil {
 		a.shown = map[string]bool{}
 	}
@@ -456,6 +553,76 @@ func (a *App) arrivals() bool {
 	return printed
 }
 
+func (a *App) hasMissingWaitingSteer(messages []honcho.Message) bool {
+	if len(a.waiting) == 0 || len(a.steerOf) == 0 {
+		return false
+	}
+	present := make(map[string]bool, len(messages))
+	for _, m := range messages {
+		present[m.ID] = true
+	}
+	for id := range a.waiting {
+		if a.steerOf[id] != "" && !present[id] {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) pageBackForWaitingSteers(ctx context.Context, newest []honcho.Message) ([]honcho.Message, error) {
+	present := make(map[string]bool, len(newest))
+	for _, m := range newest {
+		present[m.ID] = true
+	}
+	missing := map[string]bool{}
+	for id := range a.waiting {
+		if a.steerOf[id] != "" && !present[id] {
+			missing[id] = true
+		}
+	}
+	if len(missing) == 0 {
+		return newest, nil
+	}
+	var olderPages [][]honcho.Message
+	const maxBackPages = 40
+	for p := 2; p <= maxBackPages && len(missing) > 0; p++ {
+		chunk, totalPages, err := a.Honcho.LatestPage(ctx, a.session, p, latestCount)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		olderPages = append(olderPages, chunk)
+		for _, m := range chunk {
+			delete(missing, m.ID)
+		}
+		if len(chunk) < latestCount || (totalPages > 0 && p >= totalPages) {
+			break
+		}
+	}
+	if len(olderPages) == 0 {
+		return newest, nil
+	}
+	combined := make([]honcho.Message, 0, (len(olderPages)+1)*latestCount)
+	seen := make(map[string]bool, (len(olderPages)+1)*latestCount)
+	for i := len(olderPages) - 1; i >= 0; i-- {
+		for _, m := range olderPages[i] {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				combined = append(combined, m)
+			}
+		}
+	}
+	for _, m := range newest {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			combined = append(combined, m)
+		}
+	}
+	return combined, nil
+}
+
 // poll reads the newest messages of the open conversation and prints what is
 // new. done reports that the answer to turn has ended.
 func (a *App) poll(turn string) (done, printed bool, err error) {
@@ -466,6 +633,12 @@ func (a *App) poll(turn string) (done, printed bool, err error) {
 	if err != nil {
 		return false, false, err
 	}
+	if len(messages) >= latestCount && a.hasMissingWaitingSteer(messages) {
+		if expanded, pageErr := a.pageBackForWaitingSteers(ctx, messages); pageErr == nil {
+			messages = expanded
+		}
+	}
+	a.syncPromptOrderFromWindow(messages)
 	// noDir holds the prompts the bridge did not run for want of the
 	// directory; lost says the answer to one of them has just been shown.
 	noDir, lost := map[string]bool{}, false
@@ -568,7 +741,7 @@ func (a *App) poll(turn string) (done, printed bool, err error) {
 				a.recordPromptRecord(m.ID, meta.Nonce, meta.Steer, m.Content)
 			}
 			if a.waiting[m.ID] && meta.Steer != "" && meta.State != wire.StateRefused && meta.State != wire.StateSteered &&
-				(meta.Delivery == wire.DeliveryQueued || meta.State == wire.StateRunning || meta.State == wire.StateDone || meta.State == wire.StateFailed) {
+				(meta.Delivery == wire.DeliveryQueued || meta.State == wire.StateRunning || meta.State == wire.StateDone) {
 				a.ensureTurnTracking()
 				if !a.announcedFallback[m.ID] {
 					a.announcedFallback[m.ID] = true
@@ -621,6 +794,11 @@ func (a *App) poll(turn string) (done, printed bool, err error) {
 				printed = true
 				done = done || m.ID == turn
 			case wire.StateFailed:
+				if meta.Steer != "" && a.delivery[m.ID] != wire.DeliveryQueued {
+					a.ensureTurnTracking()
+					a.updateSteerHeader(m.ID, meta.Steer, wire.StateFailed)
+					a.restoreRunningTurnPrompt(meta.Steer)
+				}
 				failedDetail[m.ID] = meta.Detail
 			case wire.StateDone:
 				donePrompts[m.ID] = true
@@ -1130,6 +1308,7 @@ func (a *App) resume(want string) error {
 				a.delivery[m.ID] = meta.Delivery
 			}
 			steerNote := ""
+			pendingSteer := false
 			if meta.Steer != "" {
 				target := "turn"
 				if n := a.targetTurnNum(meta.Steer); n > 0 {
@@ -1138,31 +1317,58 @@ func (a *App) resume(want string) error {
 				switch {
 				case meta.State == wire.StateSteered || meta.Delivery == wire.DeliverySteered:
 					steerNote = "steered " + target
-				case meta.Delivery == wire.DeliveryQueued || meta.State == wire.StateRunning || meta.State == wire.StateDone || meta.State == wire.StateFailed:
+				case meta.Delivery == wire.DeliveryQueued || meta.State == wire.StateRunning || meta.State == wire.StateDone:
 					a.announcedFallback[m.ID] = true
 					a.assignTurnNum(m.ID)
 					steerNote = "queued after " + target
 				case meta.State == wire.StateRefused:
 					steerNote = "refused steer for " + target
+				case meta.State == wire.StateFailed:
+					steerNote = "failed steer for " + target
 				default:
 					steerNote = "steering " + target
+					pendingSteer = true
 				}
 			}
 			if a.live != nil {
 				a.live.setPrompt(m.Content)
 				a.Out.line("")
-				header := "you"
-				if steerNote != "" {
-					header = "you · " + steerNote
-				}
-				fill := max(31-textWidth(header), 2)
-				a.Out.line(a.Out.dim("── ") + a.Out.accent(header) + a.Out.dim(" "+strings.Repeat("─", fill)))
-				for i, line := range strings.Split(m.Content, "\n") {
-					mark := a.Out.dim("│ ")
-					if i == 0 {
-						mark = a.Out.accent("❯ ")
+				if a.clawdEnabled() {
+					for i, line := range strings.Split(m.Content, "\n") {
+						mark := "  "
+						if i == 0 {
+							mark = a.Out.bold("❯") + " "
+						}
+						a.Out.line(mark + sanitize(line))
 					}
-					a.Out.line(mark + a.Out.bold(sanitize(line)))
+					if steerNote != "" {
+						hdr := a.Out.dim("  ⎿  " + steerNote)
+						a.Out.line(hdr)
+						if pendingSteer {
+							tag := "resumed-steer-hdr-" + m.ID
+							a.live.tagLine(tag, hdr)
+							a.steerHeaderTag[m.ID] = tag
+						}
+					}
+				} else {
+					header := "you"
+					if steerNote != "" {
+						header = "you · " + steerNote
+					}
+					hdr := a.formatPromptBanner(header)
+					a.Out.line(hdr)
+					if pendingSteer {
+						tag := "resumed-steer-hdr-" + m.ID
+						a.live.tagLine(tag, hdr)
+						a.steerHeaderTag[m.ID] = tag
+					}
+					for i, line := range strings.Split(m.Content, "\n") {
+						mark := a.Out.dim("│ ")
+						if i == 0 {
+							mark = a.Out.accent("❯ ")
+						}
+						a.Out.line(mark + a.Out.bold(sanitize(line)))
+					}
 				}
 			} else if steerNote != "" {
 				a.Out.line(a.Out.dim("you ("+steerNote+"): ") + sanitize(m.Content))

@@ -384,22 +384,24 @@ class SteerProtocolAndBridgeTests(unittest.TestCase):
         self.assertIn("stream-json", argv_logged)
         self.assertNotIn("-Q", argv_logged)
 
+        def _msg_state(target_id: str) -> str | None:
+            for item in api.messages(sid):
+                if item.get("id") == target_id:
+                    return (item.get("metadata") or {}).get(bridge.KIND, {}).get("state")
+            return None
+
         # Post two quick signed steers bound to turn 1 while turn 1 is still active.
         steer1 = self._post_signed_prompt(
             api, sid, "hermes", "check bounds", "nonce-steer-1", steer_target="nonce-turn-1",
         )
         self.assertGreaterEqual(b.poll(), 1)
-        self._wait_until(
-            lambda: api.messages(sid)[1]["metadata"][bridge.KIND].get("state") == "steered",
-        )
+        self._wait_until(lambda: _msg_state(steer1["id"]) == "steered")
 
         steer2 = self._post_signed_prompt(
             api, sid, "hermes", "keep errors wrapped", "nonce-steer-2", steer_target="nonce-turn-1",
         )
         self.assertGreaterEqual(b.poll(), 1)
-        self._wait_until(
-            lambda: api.messages(sid)[2]["metadata"][bridge.KIND].get("state") == "steered",
-        )
+        self._wait_until(lambda: _msg_state(steer2["id"]) == "steered")
 
         # Release turn 1 and wait for workers to finish.
         (home / f"release_{sid}").write_text("ok", encoding="utf-8")
@@ -654,6 +656,332 @@ class SteerProtocolAndBridgeTests(unittest.TestCase):
         self.assertEqual(after_replay["state"], "steered")
         self.assertEqual(after_replay["delivery"], "steered")
         self.assertEqual(executed, ["turn one", "plain next turn"])
+
+    def test_rejected_and_timeout_steers_preserve_exactly_once(self) -> None:
+        home, fake_bin = self._install_fake_hermes_runtime()
+        os.environ["HERMES_HOME"] = str(home)
+        cli_pkg = home / "hermes-agent" / "hermes_cli"
+        (cli_pkg / "gateway_client.py").write_text(
+            "import os, time\n"
+            "from pathlib import Path\n\n"
+            "class GatewayClient:\n"
+            "    def __init__(self, hermes_home=None, timeout=10.0):\n"
+            "        self.home = Path(hermes_home or os.environ['HERMES_HOME'])\n"
+            "        self.mode = ''\n\n"
+            "    def request(self, method, params):\n"
+            "        if method != 'session.steer':\n"
+            "            return {'ok': False, 'error': f'unsupported method {method}'}\n"
+            "        text = str(params.get('text') or '')\n"
+            "        calls = self.home / 'rpc_calls.log'\n"
+            "        with calls.open('a', encoding='utf-8') as fh:\n"
+            "            fh.write(str(params.get('session_id')) + ':' + text + '\\n')\n"
+            "        if text == 'reject-ambiguous':\n"
+            "            return {'result': {'status': 'rejected', 'reason': 'past correction window'}}\n"
+            "        if text == 'reject-undelivered':\n"
+            "            return {'result': {'status': 'rejected', 'delivered': False, 'reason': 'turn closing'}}\n"
+            "        if text == 'slow-close-ok':\n"
+            "            self.mode = 'slow-close'\n"
+            "            return {'result': {'status': 'accepted'}}\n"
+            "        if text == 'hang-after-send':\n"
+            "            time.sleep(5.0)\n"
+            "            return {'ok': True}\n"
+            "        return {'ok': True}\n\n"
+            "    def close(self):\n"
+            "        if self.mode == 'slow-close':\n"
+            "            time.sleep(3.0)\n",
+            encoding="utf-8",
+        )
+
+        # 1. Slow close() after accepted RPC still returns ok=True without timing out or losing stdout.
+        slow_ok = hermes_steer.deliver_hermes_steer(
+            str(fake_bin), "sid-1", "slow-close-ok", hermes_home=home, timeout=0.4,
+        )
+        self.assertTrue(slow_ok.ok)
+
+        # 2. Pre-response hang times out with safe_to_promote=False.
+        hung = hermes_steer.deliver_hermes_steer(
+            str(fake_bin), "sid-1", "hang-after-send", hermes_home=home, timeout=0.3,
+        )
+        self.assertFalse(hung.ok)
+        self.assertFalse(hung.safe_to_promote)
+
+        # 2b. When native session ID differs from geminus session ID, a timeout/unpromotable failure
+        # must NOT submit a second time to the geminus session ID.
+        seen_sids: list[str] = []
+        registered = []
+
+        def fake_timeout_steer(_bin, target_sid, _txt, **_kw):
+            seen_sids.append(target_sid)
+            return hermes_steer.SteerOutcome(False, "gateway timed out", safe_to_promote=False, retryable_session=False)
+
+        native_script = home / "native-hermes"
+        native_script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys, time\n"
+            "_ = sys.stdin.read()\n"
+            "print(json.dumps({'type': 'system', 'session_id': 'native-different-sid'}), flush=True)\n"
+            "deadline = time.monotonic() + 5.0\n"
+            f"gate = pathlib.Path({str(home / 'release_native')!r})\n"
+            "while not gate.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "print(json.dumps({'type': 'result', 'session_id': 'native-different-sid'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        native_script.chmod(0o755)
+        hermes_prog = next(item for item in bridge.HARNESSES if item.id == "hermes")
+        t_runner = threading.Thread(
+            target=lambda: bridge.run_prompt(
+                hermes_prog,
+                str(native_script),
+                "geminus-sid-1",
+                None,
+                "hi",
+                cwd=str(self.work_cwd),
+                emit=lambda _t: None,
+                stream_json=True,
+                register_steer=lambda fn: registered.append(fn),
+                hermes_steer=fake_timeout_steer,
+            ),
+            daemon=True,
+        )
+        t_runner.start()
+        self._wait_until(lambda: bool(registered) and registered[0] is not None)
+        ok_d, _why_d, safe_d = registered[0]("once only")
+        (home / "release_native").write_text("ok", encoding="utf-8")
+        t_runner.join(timeout=5.0)
+        self.assertFalse(ok_d)
+        self.assertFalse(safe_d)
+        self.assertEqual(seen_sids, ["native-different-sid"])
+
+        # 3. End-to-end bridge check: ambiguous rejection fails without promotion; delivered:False promotes once.
+        api = FakeHonchoApi()
+        sid = "geminus-sibyl-20261214-reject"
+        api.create_session(sid, "sibyl", "hermes")
+        cfg = self._make_config(hermes_bin=str(fake_bin))
+        st = store.Store(cfg.store_path)
+
+        b = bridge.Bridge(
+            cfg,
+            st,
+            api,
+            find=lambda name, _cfg=None: str(fake_bin) if name == "hermes" else "",
+            clock=lambda: float(self.NOW),
+            discover_models=lambda _b: ([], set()),
+        )
+        self._post_signed_prompt(api, sid, "hermes", "initial turn", "nonce-rj-1")
+        b.poll()
+        self._wait_until(lambda: (home / "active" / f"{sid}.json").is_file())
+
+        ambig = self._post_signed_prompt(
+            api, sid, "hermes", "reject-ambiguous", "nonce-rj-2", steer_target="nonce-rj-1",
+        )
+        b.poll()
+        self._wait_until(
+            lambda: next(m for m in api.messages(sid) if m["id"] == ambig["id"])["metadata"][bridge.KIND].get("state") == "failed",
+        )
+
+        safe_rej = self._post_signed_prompt(
+            api, sid, "hermes", "reject-undelivered", "nonce-rj-3", steer_target="nonce-rj-1",
+        )
+        b.poll()
+        self._wait_until(
+            lambda: next(m for m in api.messages(sid) if m["id"] == safe_rej["id"])["metadata"][bridge.KIND].get("delivery") == "queued",
+        )
+
+        # Release initial turn, then also release the single promoted follow-up turn.
+        (home / f"release_{sid}").write_text("ok", encoding="utf-8")
+        b.wait(timeout=10.0)
+
+        by_id = {m["id"]: m["metadata"][bridge.KIND] for m in api.messages(sid)}
+        self.assertEqual(by_id[ambig["id"]]["state"], "failed")
+        self.assertNotIn("delivery", by_id[ambig["id"]])
+        self.assertTrue(st.is_seen("geminus:nonce-rj-2"))
+        self.assertEqual(by_id[safe_rej["id"]]["state"], "done")
+        self.assertEqual(by_id[safe_rej["id"]]["delivery"], "queued")
+        # Exactly 2 Hermes turns ran: initial turn + reject-undelivered (never reject-ambiguous).
+        self.assertEqual(len(list((home / "argv").glob("*.json"))), 2)
+
+    def test_ota_drain_restores_pending_for_intake_queued_work(self) -> None:
+        api = FakeHonchoApi()
+        sid = "geminus-sibyl-20261214-drain"
+        api.create_session(sid, "sibyl", "codex")
+        cfg = self._make_config()
+        st = store.Store(cfg.store_path)
+
+        turn1_started = threading.Event()
+        release_turn1 = threading.Event()
+        executed: list[str] = []
+
+        def fake_run(program, binary, session_id, native, prompt, *, cwd, emit, **_kw):
+            executed.append(prompt)
+            if prompt == "turn A":
+                turn1_started.set()
+                release_turn1.wait(timeout=5.0)
+            emit(f"done:{prompt}")
+            return bridge.Result(True, session_id)
+
+        b = bridge.Bridge(
+            cfg,
+            st,
+            api,
+            find=lambda name, _cfg=None: f"/usr/bin/{name}" if name == "codex" else "",
+            run=fake_run,
+            clock=lambda: float(self.NOW),
+            discover_models=lambda _b: ([], set()),
+        )
+
+        # Seed queued turn A followed by a trailing output record so messages[1] is non-runnable.
+        self._post_signed_prompt(api, sid, "codex", "turn A", "nonce-d1")
+        api.post(
+            sid,
+            "sibyl",
+            "prior output",
+            {bridge.KIND: {"v": 1, "role": "output", "turn": "m0", "seq": 1, "final": True, "ok": True, "ts": self.NOW, "sig": "x"}},
+        )
+        b.poll()
+        self.assertTrue(turn1_started.wait(timeout=5.0))
+
+        steer_b = self._post_signed_prompt(
+            api, sid, "codex", "steer B", "nonce-d2", steer_target="nonce-d1",
+        )
+        b.poll()
+        self._wait_until(
+            lambda: next(m for m in api.messages(sid) if m["id"] == steer_b["id"])["metadata"][bridge.KIND].get("delivery") == "queued",
+        )
+
+        # OTA begins draining before turn A finishes.
+        b.begin_drain()
+        release_turn1.set()
+        b.wait(timeout=5.0)
+
+        # Steer B was not run during drain, and pending MUST be restored so post-OTA poll discovers it.
+        self.assertEqual(executed, ["turn A"])
+        self.assertEqual([s["id"] for s in api.pending_sessions("sibyl")], [sid])
+
+        b.cancel_drain()
+        b.poll()
+        b.wait(timeout=5.0)
+        self.assertEqual(executed, ["turn A", "steer B"])
+
+    def test_malformed_historical_settings_and_login_shell_probe_and_atomic_store(self) -> None:
+        # 1. Atomic Store.mark_steered / mark_steer_failed.
+        cfg = self._make_config()
+        st = store.Store(cfg.store_path)
+        st.mark_steered("nonce-atom-1", "m42")
+        self.assertTrue(st.is_seen("geminus:nonce-atom-1"))
+        self.assertEqual(st.get_meta("geminus_steered:nonce-atom-1"), "m42")
+        st.mark_steer_failed("nonce-atom-2", "ambiguous timeout")
+        self.assertTrue(st.is_seen("geminus:nonce-atom-2"))
+        self.assertEqual(st.get_meta("geminus_steer_failed:nonce-atom-2"), "ambiguous timeout")
+
+        # 2. _ActiveTurn.set_deliver(None) does not block while delivery_lock is held.
+        prog = next(item for item in bridge.HARNESSES if item.id == "hermes")
+        active = bridge._ActiveTurn("s", "m1", "n1", {}, prog, True)
+        active.set_deliver(lambda _t: (True, "", False))
+        active.delivery_lock.acquire()
+        try:
+            t0 = time.monotonic()
+            active.set_deliver(None)
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertIsNone(active.deliver)
+        finally:
+            active.delivery_lock.release()
+
+        # 3. Historical prompt with non-string model (e.g. 123) is skipped without crashing _target_turn_exists.
+        api = FakeHonchoApi()
+        sid = "geminus-sibyl-20261214-hist"
+        api.create_session(sid, "sibyl", "codex")
+        executed: list[str] = []
+
+        def fake_run(program, binary, session_id, native, prompt, *, cwd, emit, **_kw):
+            executed.append(prompt)
+            emit(f"ok:{prompt}")
+            return bridge.Result(True, session_id)
+
+        b = bridge.Bridge(
+            cfg,
+            st,
+            api,
+            find=lambda name, _cfg=None: f"/usr/bin/{name}" if name == "codex" else "",
+            run=fake_run,
+            clock=lambda: float(self.NOW),
+            discover_models=lambda _b: ([], set()),
+        )
+        # Malformed terminal record (not in seen store) sharing nonce with a valid terminal record after it.
+        api.post(
+            sid,
+            "h1karu",
+            "corrupt historical",
+            {bridge.KIND: {"v": 1, "role": "prompt", "nonce": "nonce-h1", "ts": self.NOW, "state": "done", "model": 123, "sig": "bad"}},
+        )
+        valid_hist = self._post_signed_prompt(api, sid, "codex", "valid historical", "nonce-h1")
+        valid_meta = copy.deepcopy(valid_hist["metadata"])
+        valid_meta[bridge.KIND]["state"] = "done"
+        api.set_message_metadata(sid, valid_hist["id"], valid_meta)
+
+        bad_only = api.post(
+            sid,
+            "h1karu",
+            "only corrupt",
+            {bridge.KIND: {"v": 1, "role": "prompt", "nonce": "nonce-h-bad", "ts": self.NOW, "state": "done", "model": 123, "sig": "bad"}},
+        )
+        _ = bad_only
+
+        refused_steer = self._post_signed_prompt(
+            api, sid, "codex", "steer bad", "nonce-h2", steer_target="nonce-h-bad",
+        )
+        promoted_steer = self._post_signed_prompt(
+            api, sid, "codex", "steer good", "nonce-h3", steer_target="nonce-h1",
+        )
+        b.poll()
+        b.wait(timeout=5.0)
+
+        by_id = {m["id"]: m["metadata"][bridge.KIND] for m in api.messages(sid)}
+        self.assertEqual(by_id[refused_steer["id"]]["state"], "refused")
+        self.assertEqual(by_id[promoted_steer["id"]]["state"], "done")
+        self.assertEqual(by_id[promoted_steer["id"]]["delivery"], "queued")
+        self.assertEqual(executed, ["steer good"])
+
+        # 4. Card publication probes Hermes using login-shell PATH so wrapper scripts do not cache False.
+        home, _ = self._install_fake_hermes_runtime()
+        os.environ["HERMES_HOME"] = str(home)
+        helper_dir = self.root / "login_only_bin"
+        helper_dir.mkdir(parents=True, exist_ok=True)
+        (helper_dir / "hermes-login-helper").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (helper_dir / "hermes-login-helper").chmod(0o755)
+        wrapper = home / "wrapped-hermes"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, shutil, sys\n"
+            "if not shutil.which('hermes-login-helper'):\n"
+            "    sys.exit(127)\n"
+            "print('Usage: hermes chat [--format stream-json]')\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        stream_decode.clear_probe_cache()
+        hermes_steer.clear_hermes_steer_cache()
+        prev_cache = dict(bridge._shell_env)
+        try:
+            login_env = dict(os.environ)
+            login_env["PATH"] = str(helper_dir) + os.pathsep + login_env.get("PATH", "")
+            with bridge._shell_lock:
+                bridge._shell_env["env"] = login_env
+                bridge._shell_env["at"] = time.monotonic()
+            b2 = bridge.Bridge(
+                self._make_config(hermes_bin=str(wrapper)),
+                st,
+                api,
+                find=lambda name, _cfg=None: str(wrapper) if name == "hermes" else "",
+                clock=lambda: float(self.NOW),
+                discover_models=lambda _b: ([], set()),
+            )
+            self.assertTrue(b2.publish_card(force=True))
+            card = api.peer_meta[("sibyl", bridge.NODE_KEY)]
+            self.assertIn("steer:hermes", card["capabilities"])
+        finally:
+            with bridge._shell_lock:
+                bridge._shell_env.update(prev_cache)
 
 
 if __name__ == "__main__":
