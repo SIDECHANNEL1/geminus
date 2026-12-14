@@ -38,9 +38,13 @@ const (
 
 	StateQueued  = "queued"
 	StateRunning = "running"
+	StateSteered = "steered"
 	StateDone    = "done"
 	StateFailed  = "failed"
 	StateRefused = "refused"
+
+	DeliverySteered = "steered"
+	DeliveryQueued  = "queued"
 
 	// DetailNoDirectory is the detail of a prompt the bridge did not run
 	// because the conversation's directory is not on its computer.
@@ -228,6 +232,27 @@ func PromptLabel(session, persona, harness, human, nonce, cwd string, t Tuning) 
 	return fmt.Sprintf("geminus-prompt:%s:%s:%s:%s:%s:%s", session, persona, harness, human, nonce, digest(cwd)) + t.part()
 }
 
+// SteerLabel binds a steer prompt to everything PromptLabel covers plus the
+// nonce of the running turn it steers. Its ":steer:" segment keeps it strictly
+// disjoint from PromptLabel so stripping steer metadata invalidates the signature.
+func SteerLabel(session, persona, program, human, nonce, targetNonce, cwd string, t Tuning) string {
+	return PromptLabel(session, persona, program, human, nonce, cwd, t) + ":steer:" + digest(targetNonce)
+}
+
+// ValidSteerTarget reports whether value is a well-formed target turn nonce
+// (1..128 printable ASCII bytes without whitespace or control characters).
+func ValidSteerTarget(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] <= ' ' || value[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // OutputLabel binds a piece of output to its turn, position and the agent
 // program's own session ID.
 func OutputLabel(session, turn string, seq int, final, ok bool, native string) string {
@@ -392,14 +417,19 @@ type Message struct {
 	Sig    string `json:"sig"`
 	SigAlg string `json:"sig_alg,omitempty"`
 
-	// Prompt fields. Model, Effort, and Mode are what the owner set for this run;
-	// empty means the agent program's default.
-	Nonce  string `json:"nonce,omitempty"`
-	State  string `json:"state,omitempty"`
-	Detail string `json:"detail,omitempty"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
-	Mode   string `json:"mode,omitempty"`
+	// Prompt / steer fields. Model, Effort, and Mode are what the owner set for
+	// this run; empty means the agent program's default. Steer names the target
+	// turn nonce when a line was typed during a running turn, and Delivery
+	// records whether the bridge steered it live ("steered") or promoted it to
+	// run after the active turn ("queued").
+	Nonce    string `json:"nonce,omitempty"`
+	Steer    string `json:"steer,omitempty"`
+	Delivery string `json:"delivery,omitempty"`
+	State    string `json:"state,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
+	Mode     string `json:"mode,omitempty"`
 
 	// Output / state fields.
 	Turn   string `json:"turn,omitempty"`
@@ -448,6 +478,10 @@ type Harness struct {
 	// bridge (keys: "model", "effort", "mode") so geminus can show actual
 	// values instead of hiding them behind "default".
 	Defaults map[string]string `json:"defaults,omitempty"`
+	// Steer reports whether the bridge can deliver input into a running turn of
+	// this program rather than falling back to queueing. Authenticated by CapsSig
+	// via "steer:<id>" in NodeCard.Capabilities.
+	Steer bool `json:"steer,omitempty"`
 }
 
 // DefaultFor returns the bridge-advertised host default for key ("model",
@@ -565,6 +599,9 @@ func ParseNodeCard(secret []byte, peer string, raw json.RawMessage) (NodeCard, b
 	// Likewise protocol/capabilities claims nobody signed are ignored.
 	if card.CapsSig == "" || card.Proto <= 0 || !Verify(secret, CapsText(card.Proto, card.BridgeVersion, card.Capabilities), CapsLabel(peer), card.TS, card.CapsSig) {
 		card.Proto, card.BridgeVersion, card.Capabilities, card.CapsSig = 0, "", nil, ""
+	}
+	for i := range card.Harnesses {
+		card.Harnesses[i].Steer = card.HasCapability(CapSteerPrefix + card.Harnesses[i].ID)
 	}
 	return card, true
 }

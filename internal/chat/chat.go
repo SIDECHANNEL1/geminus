@@ -169,6 +169,23 @@ type App struct {
 	// the last state seen for each.
 	waiting map[string]bool
 	state   map[string]string
+	// Turn-order and steer tracking for the open conversation.
+	promptOrder       []string
+	inPromptOrder     map[string]bool
+	isTurn            map[string]bool
+	turnOrder         []string
+	turnNum           map[string]int
+	turnNonce         map[string]string
+	turnByNonce       map[string]string
+	steerOf           map[string]string
+	delivery          map[string]string
+	announcedFallback map[string]bool
+	skipPreSendPoll   bool
+	ignoreAskForLine  bool
+	nextHeaderSeq     int
+	pendingHeaderTag  string
+	steerHeaderTag    map[string]string
+	remoteSteer       map[string]bool
 	// presenceSession and presenceSent track the last presence heartbeat sent.
 	presenceSession string
 	presenceSent    time.Time
@@ -387,6 +404,7 @@ func (a *App) main(req request, in io.Reader, errw io.Writer) int {
 	}
 	updatedFrom := consumeUpdatedFrom()
 	a.initClawd(req)
+	a.syncGreeting()
 	a.initNotify(req)
 	// On a terminal: the prompt box. Otherwise line by line.
 	stop := func() {}

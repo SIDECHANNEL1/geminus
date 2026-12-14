@@ -118,6 +118,18 @@ class Store:
         with self._tx() as db:
             db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?)", (honcho_id, _now(now)))
 
+    def mark_steered(self, steer_nonce: str, msg_id: str, now: float | None = None) -> None:
+        """Atomically record a delivered steer's seen nonce and crash-recovery marker."""
+        with self._tx() as db:
+            db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?)", ("geminus:" + steer_nonce, _now(now)))
+            db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", ("geminus_steered:" + steer_nonce, str(msg_id)))
+
+    def mark_steer_failed(self, steer_nonce: str, detail: str, now: float | None = None) -> None:
+        """Atomically record an unpromotable failed steer's seen nonce and failure reason."""
+        with self._tx() as db:
+            db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?)", ("geminus:" + steer_nonce, _now(now)))
+            db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", ("geminus_steer_failed:" + steer_nonce, str(detail or "steer failed")))
+
     # ----- multipart assembly ----------------------------------------------------
 
     def add_part(self, msg_id: str, part: int, total: int, sender: str, provenance: str, wire: str) -> list[str]:

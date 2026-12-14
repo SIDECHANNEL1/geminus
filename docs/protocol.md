@@ -15,7 +15,7 @@ geminus and geminish are separate products that share a Honcho workspace. A reco
 | A conversation | One session, metadata `kind: geminus` | geminus creates it; both write messages |
 | What the person said | A message by the human peer; the content is the prompt, verbatim | geminus |
 | What the agent answered | Messages by the persona peer; the content is the output, verbatim | The bridge |
-| How far a prompt got | The prompt message's metadata, field `state` | The bridge |
+| How far a prompt got | The prompt message's metadata, fields `state` and optional `delivery` | The bridge |
 | The person's defaults | The human peer's metadata, key `geminus` | geminus |
 
 geminus reads two existing files and writes neither: the Hermes profile's `honcho.json` (Honcho address, workspace, token, this computer's agent, the human's peer name) and `geminise.json` (members and the signing secret).
@@ -51,17 +51,21 @@ Bridges support `"human_auth": "dual"` (default during migration: verifies Ed255
 
 | Record | content | label |
 |---|---|---|
-| Prompt | the message content | `geminus-prompt:<session>:<persona>:<harness>:<human>:<nonce>:<H(cwd)>[:<H(model)>:<H(effort)>]` |
+| Prompt | the message content | `geminus-prompt:<session>:<persona>:<harness>:<human>:<nonce>:<H(cwd)>[:<H(model)>:<H(effort)>[:<H(mode)>]]` |
+| Steer | the message content | `<Prompt label>:steer:<H(target_nonce)>` |
 | Output | the message content | `geminus-output:<session>:<turn>:<seq>:<final 0 or 1>:<ok 0 or 1>:<H(native)>` |
 | Node card | harness IDs joined with `,` | `geminus-node:<peer>` |
 | Node card options | one entry per harness, joined with `,`; an entry is the ID and its options joined with `:` (`claude:model:effort,opencode:model`) | `geminus-node-options:<peer>` |
 | Node card directory | the directory | `geminus-node-cwd:<peer>` |
-| Session | the title | `geminus-session:<session>:<persona>:<harness>:<human>:<H(cwd)>[:<H(model)>:<H(effort)>]`, with `ts` = `updated` |
+| Node card capabilities | `v<proto>:<bridge_version>:<sorted unique capabilities joined with ,>` | `geminus-node-caps:<peer>` |
+| Session | the title | `geminus-session:<session>:<persona>:<harness>:<human>:<H(cwd)>[:<H(model)>:<H(effort)>[:<H(mode)>]]`, with `ts` = `updated` |
 | Defaults | the defaults as JSON text | `geminus-defaults:<human>` |
 
 `H(x)` is the hex SHA-256 of `x`, used for free-form values so that they cannot run into the fields beside them.
 
-The part in brackets is present when a model or an effort is set, with both digests, and absent when neither is. A record without settings is therefore signed exactly as it was before settings existed (geminish 0.5), and geminus and bridges of different ages keep working together for such records. The two forms cannot be confused: adding a setting to a record signed without one, or removing the settings from one signed with them, changes the label, so the signature no longer verifies.
+The outer bracketed tuning part is present when `model`, `effort`, or `mode` is set (always carrying `<H(model)>:<H(effort)>`, plus `:<H(mode)>` when `mode` is non-empty), and absent when all three are empty. A record without settings is therefore signed exactly as it was before settings existed (geminish 0.5), and geminus and bridges of different ages keep working together for such records. The two forms cannot be confused: adding a setting to a record signed without one, or removing the settings from one signed with them, changes the label, so the signature no longer verifies.
+
+`SteerLabel` extends `PromptLabel` with `:steer:<H(target_nonce)>`. Because every optional tuning segment in `PromptLabel` is a 64-character lowercase hex SHA-256 digest and the literal segment `steer` is five characters containing non-hex letters (`s`, `t`, `r`), the two label sets are strictly disjoint for all inputs: stripping `"steer"` from a signed steer's metadata makes a verifier check `PromptLabel` and fail signature verification, while adding `"steer"` to an ordinary signed prompt makes `SteerLabel` fail in reverse.
 
 What a signature covers decides what cannot be changed behind the signer's back. A prompt is bound to the directory it runs in, because session metadata, where the directory is written, can be rewritten by anyone holding the Honcho token. It is bound to the model and effort it carries for the same reason. An output piece is bound to the agent program's session ID it reports, because the bridge continues that session on the next prompt.
 
@@ -102,7 +106,32 @@ metadata  {"geminus": {"v": 1, "role": "prompt", "nonce": "<uuid>", "ts": 179508
 
 The bridge runs a prompt once, when all of these hold: the session is its own; the author is a member listed as `human`; the signature verifies for the session's persona, harness and `cwd` as its metadata states them now and for the `model` and `effort` in the prompt's own metadata; `ts` is at most 7 days old and not more than 5 minutes ahead; and it has not handled that `nonce` before (it remembers handled nonces locally). It then moves `state` through `running` to `done`, `failed` or `refused`, adding `detail` when there is something to say. Anything else is left alone.
 
-Prompts of one session run one at a time, in the order Honcho stored them.
+Prompts of one session run one at a time, in the order Honcho stored them, unless a prompt is a steer delivered into the currently running turn.
+
+### Steering a running turn
+
+When a turn of the open conversation is already in `state: "running"` (when earlier prompts are still awaited, geminus polls Honcho once before sending so its view of the active turn is current), a line the owner types is sent as a `role: "prompt"` message carrying a fresh `nonce` of its own and `"steer": "<target_nonce>"`:
+
+```
+metadata  {"geminus": {"v": 1, "role": "prompt", "nonce": "<32-hex>", "steer": "<target_turn_nonce>",
+                       "ts": 1795083512, "sig": "…", "sig_alg": "ed25519",
+                       "state": "queued", "model": "opus", "effort": "high", "mode": "accept-edits"}}
+```
+
+- **How a steer is distinguished:** An ordinary prompt omits `"steer"` (or leaves it `""`) and is signed under `PromptLabel`. A steer sets `"steer"` to the `nonce` of the running turn it targets (`1..128` printable ASCII bytes `0x21..0x7e`, no whitespace or control characters, and `steer != nonce`) and is signed under `SteerLabel` (`<PromptLabel>:steer:<H(steer)>`).
+- **Target binding and verification:** A bridge accepts a steer only when all ordinary prompt checks pass (session ownership, active `human` author, `SteerLabel` signature under HMAC or Ed25519 per `human_auth`, `ts` within 7 days past / 300 seconds future, and `nonce` not yet marked seen) **and** `"steer"` matches either the session's currently active turn in memory or an earlier verified, non-refused prompt by the same human author in that session. A steer whose `"steer"` target does not exist in the conversation (or was `refused`), or whose `"steer"` field was stripped or altered in Honcho, is marked `state: "refused"` and is never executed as a fresh unbound prompt.
+- **In-flight adjudication, `state`, and `delivery`:** When `session.pending` becomes `true` while a worker is already running a turn for that session, the bridge runs a concurrent intake pass against the active turn rather than waiting for the turn to exit:
+  - `state: "steered"`, `delivery: "steered"` — the target turn (`nonce == steer`) is still active and its program's mid-turn steer channel accepted the text. Under the active-turn lock, the bridge commits `geminus:<nonce>` in `seen` together with `geminus_steered:<nonce>` in `meta` in a single SQLite transaction (so crash recovery restores `state: "steered"` if the process exits before updating Honcho) and writes `state: "steered"`, `delivery: "steered"`. No `role: "output"` is posted for the steer's message ID; output continues under the target turn's message ID. To geminus, `state: "steered"` is terminal: it prints `↳ steered into turn N`, updates the utterance header to `steered turn N`, restores the sticky header to the active turn's prompt, and stops waiting on the steer message ID.
+  - `delivery: "queued"` (with `state: "queued"`, then `"running"`, then `"done"` or `"failed"`) — fallback promotion when the steer was provably not delivered into the active turn: the active program cannot steer mid-turn (`steer=false`, `detail: "one-shot mode; cannot steer"`), the target turn ended before dispatch or the gateway confirmed non-delivery via `delivered: false` (`detail: "turn ended before steer"` / `"active turn rejected steer"`), or the verified target turn already finished before intake (`detail: "turn already ended"`). During intake the bridge leaves `geminus:<nonce>` unseen so the session worker promotes and runs the record **at most once** as the next turn in Honcho storage order, marking `geminus:<nonce>` seen at turn start and preserving `delivery: "queued"` across `running` and terminal `done`/`failed`. To geminus, `delivery: "queued"` immediately switches the utterance header to `queued after turn N`, reconciles turn numbers in Honcho storage order, prints `! queued after turn N (<detail>)`, and changes the activity line from `steering turn N` to `K queued after this turn`.
+  - `state: "failed"` (without `delivery: "queued"`) — unpromotable delivery failure when the mid-turn RPC rejects a steer without confirming `delivered: false` or times out after dispatch without a flushed acknowledgement, leaving delivery ambiguous. To prevent duplicate submission, the bridge commits `geminus:<nonce>` seen with `geminus_steer_failed:<nonce>` in one transaction and writes `state: "failed"` with `detail`; geminus updates the header to `failed steer for turn N` and prints `✗ <persona>: <detail>`.
+  - `state: "refused"` — terminal refusal (`detail` states why). Never executed; geminus prints `✗ <persona> refused the steer: <detail>`.
+- **Turn-end race safety:** Handler invalidation (`set_deliver(None)` / `close()`) uses an in-memory lock separate from the RPC delivery lock and bounds delivery by the turn deadline, and the finishing turn closes the active-turn handle and joins any in-flight intake worker before returning to the sequential turn loop. A steer racing turn completion is therefore delivered live (`state: "steered"`), failed without promotion if post-dispatch outcome is unknown (`state: "failed"`), or left unseen with `delivery: "queued"` and run once as the next turn — never executed twice and never dropped.
+
+### Version compatibility for steers
+
+- **New client against an older bridge (pre-steer):** The client posts `role: "prompt"` with `"steer"` signed under `SteerLabel` and sets `pending: true`. When the older bridge evaluates the message (after its current turn ends), it verifies against plain `PromptLabel`, fails signature verification, and writes `state: "refused"`, `detail: "the signature does not verify"`. The line is neither dropped silently nor executed silently as an unbound prompt; when the peer's node card lacks `"steer"`, geminus adds a hint explaining that the bridge runs an older geminish without steer support.
+- **Older client against a newer bridge:** An older client sends ordinary `role: "prompt"` records without `"steer"` signed under `PromptLabel`. In-flight intake leaves plain prompts queued without setting `delivery`, and the session worker runs them one after another as before.
+- **Older client reading a conversation with steers:** An older client checks every `role: "prompt"` against `PromptLabel`, so a `SteerLabel`-signed steer triggers its standard unsigned-message warning rather than disappearing silently, while every bridge-signed `role: "output"` (from both steered turns and promoted `delivery: "queued"` turns) still verifies under `OutputLabel` and renders normally.
 
 ## Output
 
@@ -121,10 +150,18 @@ metadata  {"geminus": {"v": 1, "role": "output", "turn": "<id of the prompt mess
 ## Node card
 
 ```
-peer metadata  {"geminus_node": {"v": 1, "harnesses": [{"id": "claude", "name": "Claude Code",
-                                                         "options": ["model", "effort"]}, …],
+peer metadata  {"geminus_node": {"v": 1, "harnesses": [{"id": "hermes", "name": "Hermes Agent",
+                                                         "options": ["model", "effort", "mode"],
+                                                         "steer": true},
+                                                        {"id": "claude", "name": "Claude Code",
+                                                         "options": ["model", "effort", "mode"]}, …],
                                  "cwd": "/home/me", "ts": 1795083000,
-                                 "sig": "…", "options_sig": "…", "cwd_sig": "…"}}
+                                 "sig": "…", "options_sig": "…", "cwd_sig": "…",
+                                 "proto": 1, "bridge_version": "0.12.2",
+                                 "capabilities": ["ask_question", "ed25519", "model_menu",
+                                                  "multi_pubkey", "provider_model",
+                                                  "steer", "steer:hermes"],
+                                 "caps_sig": "…"}}
 ```
 
 The bridge publishes it when it starts and every five minutes, listing the agent programs found on that computer's `PATH` at that moment. geminus offers exactly these, and shows the card's age as "last seen".
@@ -134,6 +171,8 @@ The bridge publishes it when it starts and every five minutes, listing the agent
 `sig` covers the harness IDs, as it has from the start, and `options_sig` the IDs with their options. A geminus older than options verifies `sig` and ignores the rest; a card from a bridge older than options has no `options_sig`, and geminus then offers its programs without settings. Options whose signature does not verify are treated the same way: not there.
 
 `cwd` is the bridge's default directory: where a prompt runs when its conversation names none. geminus only shows it, under the prompt box, and `cwd_sig` signs it so that what is shown is what that computer said. A card without it, or with one that does not verify, is read as before and geminus then says "default directory" without a path.
+
+`proto`, `bridge_version`, and `capabilities` declare the bridge's wire protocol version and supported extensions, authenticated by `caps_sig` (`geminus-node-caps:<peer>` over `v<proto>:<bridge_version>:<sorted unique capabilities joined with ,>`). `"steer"` declares that the bridge implements `SteerLabel` verification, in-flight intake, `state: "steered"`, and `delivery: "queued"`; `"steer:<id>"` declares that program `<id>` on this host can accept a live steer mid-turn (also mirrored as `"steer": true` on that entry for readability). geminus sets a program's `Steer` capability strictly from a verified `caps_sig` containing `"steer:<id>"`: if `caps_sig` is missing or fails verification, or omits `"steer:<id>"`, any `"steer": true` field in JSON is ignored and cleared to `false`.
 
 ## Defaults
 
@@ -166,14 +205,25 @@ Programs are found and started in the environment of the computer's owner, read 
 
 | Harness | First prompt | Later prompts | Output read as |
 |---|---|---|---|
-| `hermes` | `hermes chat -Q --continue <session> --create-if-missing --source tool --query-file -` | same | text |
-| `claude` | `claude -p --session-id <uuid>` (prompt on stdin) | `claude -p --resume <uuid>` | text |
+| `hermes` | `hermes chat --format stream-json --continue <session> --create-if-missing --source tool --query-file -` (falls back to `-Q` in place of `--format stream-json` if unsupported) | same | JSON lines (`system`, `text`, `result`), or text with `-Q` |
+| `claude` | `claude -p --session-id <uuid>` (prompt on stdin; or `--output-format stream-json` / `Resident` JSONL stdio) | `claude -p --resume <uuid>` | JSON lines or text |
 | `codex` | `codex exec --json --skip-git-repo-check -` | `codex exec resume <id> --json --skip-git-repo-check -` | JSON lines: `thread.started`, `agent_message` |
 | `grok` | `grok -p <prompt> --output-format json` | `… -r <id>` | one JSON object: `text`, `sessionId` |
 | `pi` | `pi -p --session-id <session> <prompt>` | same | text |
 | `opencode` | `opencode run -s <session> <prompt>` | same | text |
 
 For `claude` the UUID is derived from the Honcho session ID, so it is the same on every turn without being stored.
+
+| Program | Mid-turn steering (`steer:<id>`) | How mid-turn steers are handled |
+|---|---|---|
+| `hermes` | Yes, when `hermes chat --help` supports `stream-json` and `hermes_cli/gateway*.py` exposes `session.steer` (`probe_hermes_steer`) | Run without `-Q`; once the initial `{"type": "system", "session_id": "…"}` event arrives, the bridge invokes `session.steer` against the active gateway session (`state: "steered"`, `delivery: "steered"`). Legacy binaries without `stream-json` + `session.steer` omit `"steer:hermes"` and queue visibly. |
+| `claude` | No (`steer=false`) | `-p` (and `Resident` `-p --input-format stream-json`) processes one user turn per terminal `result` without a mid-turn steer frame; steers are marked `delivery: "queued"` and run once as the next turn. |
+| `codex` | No (`steer=false`) | `codex exec … -` reads `stdin` to EOF before starting the turn; steers are marked `delivery: "queued"` and run once as the next turn. |
+| `grok` | No (`steer=false`) | One-shot `-p <prompt>` (`stdin` is `/dev/null`); steers are marked `delivery: "queued"` and run once as the next turn. |
+| `pi` | No (`steer=false`) | One-shot `-p … <prompt>` (`stdin` is `/dev/null`); steers are marked `delivery: "queued"` and run once as the next turn. |
+| `opencode` | No (`steer=false`) | One-shot `opencode run … <prompt>` (`stdin` is `/dev/null`); steers are marked `delivery: "queued"` and run once as the next turn. |
+
+A program that cannot steer never causes a typed line to fail or be dropped: the bridge records `delivery: "queued"` (`detail: "one-shot mode; cannot steer"`), geminus announces that the line was queued after the active turn rather than steered, and the session worker runs it once when the active turn finishes.
 
 | Harness | Model | Effort |
 |---|---|---|

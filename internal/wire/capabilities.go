@@ -16,6 +16,8 @@ const (
 	CapMultiPubkey   = "multi_pubkey"
 	CapModelMenu     = "model_menu"
 	CapProviderModel = "provider_model"
+	CapSteer         = "steer"
+	CapSteerPrefix   = "steer:"
 
 	// MinEd25519BridgeVersion is the minimum geminish version that supports
 	// Ed25519 human prompt verification and multi-pubkey configs.
@@ -117,6 +119,39 @@ func RefusalHint(peer string, card NodeCard, detail string, useEd25519 bool) str
 		return fmt.Sprintf(
 			"hint: %s runs geminish %s without %s support; upgrade %s's geminish to >= %s",
 			peer, ver, CapEd25519, peer, MinEd25519BridgeVersion,
+		)
+	}
+	return ""
+}
+
+// SteerRefusalHint returns an actionable compatibility hint when a bridge
+// refuses a steer prompt (for example an older bridge checking plain
+// PromptLabel instead of SteerLabel), or "" when no mismatch hint applies.
+func SteerRefusalHint(peer string, card NodeCard, detail string, useEd25519 bool) string {
+	if h := RefusalHint(peer, card, detail, useEd25519); h != "" {
+		if !card.CapabilitiesVerified() || !card.HasCapability(CapSteer) {
+			return h + "; steering a running turn also requires " + CapSteer + " support (or resend after the running turn finishes)"
+		}
+		return h
+	}
+	lower := strings.ToLower(detail)
+	if !strings.Contains(lower, "signature") {
+		return ""
+	}
+	if !card.CapabilitiesVerified() {
+		return fmt.Sprintf(
+			"hint: %s did not advertise %s support (likely older geminish); upgrade %s's geminish or wait for the running turn to finish",
+			peer, CapSteer, peer,
+		)
+	}
+	if !card.HasCapability(CapSteer) {
+		ver := card.BridgeVersion
+		if ver == "" {
+			ver = "unknown"
+		}
+		return fmt.Sprintf(
+			"hint: %s runs geminish %s without %s support; upgrade %s's geminish or wait for the running turn to finish",
+			peer, ver, CapSteer, peer,
 		)
 	}
 	return ""

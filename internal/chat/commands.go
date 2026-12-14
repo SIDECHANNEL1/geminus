@@ -14,10 +14,10 @@ import (
 )
 
 func (a *App) handle(line string) error {
-	if a.expirePendingAsk() {
+	if !a.ignoreAskForLine && a.expirePendingAsk() {
 		return errors.New("permission question expired; no answer sent")
 	}
-	if a.pendingAsk != nil {
+	if a.pendingAsk != nil && !a.ignoreAskForLine {
 		if a.pendingAsk.isQuestion() {
 			if !isGeminusCommand(line) {
 				qs := effectiveQuestions(a.pendingAsk.toAskPayload())
@@ -116,6 +116,7 @@ func (a *App) handle(line string) error {
 		a.tuning = a.defaultTuning(a.cur.Name, *a.harness)
 		a.shown, a.waiting, a.state = map[string]bool{}, map[string]bool{}, map[string]string{}
 		a.shownTurn, a.turnPrompt = map[string]bool{}, map[string]string{}
+		a.resetTurnTracking()
 		a.resetAskState()
 		a.notifyResetTurnState()
 		if a.live != nil {
