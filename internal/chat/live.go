@@ -55,6 +55,7 @@ const (
 type transcriptLine struct {
 	text   string
 	prompt string // one-line user prompt active when this line was written
+	tag    string // optional ID allowing an in-flight header line to be updated in place
 }
 
 type wrappedLine struct {
@@ -129,12 +130,52 @@ func newLiveWith(out io.Writer, cols, rows int, pal palette, now func() time.Tim
 
 func (l *live) width() int { return max(l.cols-1, 24) }
 
+func (l *live) viewportWidth() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.width()
+}
+
 // setPrompt records the one-line user prompt for subsequent transcript lines.
 func (l *live) setPrompt(prompt string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.curPrompt = oneLine(prompt)
 	l.draw()
+}
+
+// tagLine attaches tag to the newest untagged transcript line matching exact.
+func (l *live) tagLine(tag, exact string) {
+	if tag == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.lines) - 1; i >= 0; i-- {
+		if l.lines[i].tag == "" && l.lines[i].text == exact {
+			l.lines[i].tag = tag
+			return
+		}
+	}
+}
+
+// replaceTaggedLine updates the transcript line identified by tag in place and redraws.
+func (l *live) replaceTaggedLine(tag, replacement string) bool {
+	if tag == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.lines) - 1; i >= 0; i-- {
+		if l.lines[i].tag == tag {
+			if l.lines[i].text != replacement {
+				l.lines[i].text = replacement
+				l.draw()
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // hasDraft reports whether the user currently has unsent text in the prompt box.

@@ -169,6 +169,19 @@ type App struct {
 	// the last state seen for each.
 	waiting map[string]bool
 	state   map[string]string
+	// Turn-order and steer tracking for the open conversation.
+	turnOrder         []string
+	turnNum           map[string]int
+	turnNonce         map[string]string
+	turnByNonce       map[string]string
+	steerOf           map[string]string
+	delivery          map[string]string
+	announcedFallback map[string]bool
+	skipPreSendPoll   bool
+	nextHeaderSeq     int
+	pendingHeaderTag  string
+	steerHeaderTag    map[string]string
+	remoteSteer       map[string]bool
 	// presenceSession and presenceSent track the last presence heartbeat sent.
 	presenceSession string
 	presenceSent    time.Time

@@ -47,6 +47,9 @@ type view struct {
 	// "not picked up" is spelled out.
 	waiting      int
 	running      bool
+	runningTurn  int
+	steering     int
+	queuedAfter  int
 	toolActivity string
 	since        time.Time
 	rang         bool
@@ -466,7 +469,23 @@ func activity(in frameInput, width int) string {
 		}
 	}
 	if v.waiting > 1 {
-		plain += fmt.Sprintf(" · %d prompts waiting", v.waiting)
+		if v.running && (v.steering > 0 || v.queuedAfter > 0) {
+			if v.steering > 0 {
+				turnLabel := "steering current turn"
+				if v.runningTurn > 0 {
+					turnLabel = fmt.Sprintf("steering turn %d", v.runningTurn)
+				}
+				if v.steering > 1 {
+					turnLabel = fmt.Sprintf("%s (%d)", turnLabel, v.steering)
+				}
+				plain += " · " + turnLabel
+			}
+			if v.queuedAfter > 0 {
+				plain += fmt.Sprintf(" · %d queued after this turn", v.queuedAfter)
+			}
+		} else {
+			plain += fmt.Sprintf(" · %d prompts waiting", v.waiting)
+		}
 	}
 	plain = clipWidth(plain, width-3)
 	if v.running {

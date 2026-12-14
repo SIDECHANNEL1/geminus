@@ -271,7 +271,25 @@ func clawdActivity(in frameInput, width int) string {
 
 	detail := fmt.Sprintf("(%s · esc to interrupt)", elapsed(took))
 	if v.waiting > 1 {
-		detail = fmt.Sprintf("(%s · %d queued)", elapsed(took), v.waiting)
+		if v.running && (v.steering > 0 || v.queuedAfter > 0) {
+			parts := []string{elapsed(took)}
+			if v.steering > 0 {
+				s := "steering"
+				if v.runningTurn > 0 {
+					s = fmt.Sprintf("steering turn %d", v.runningTurn)
+				}
+				if v.steering > 1 {
+					s = fmt.Sprintf("%s ×%d", s, v.steering)
+				}
+				parts = append(parts, s)
+			}
+			if v.queuedAfter > 0 {
+				parts = append(parts, fmt.Sprintf("%d queued after this turn", v.queuedAfter))
+			}
+			detail = "(" + strings.Join(parts, " · ") + ")"
+		} else {
+			detail = fmt.Sprintf("(%s · %d queued)", elapsed(took), v.waiting)
+		}
 	}
 	plain := verb + " " + detail
 	if textWidth(plain) > width-3 {

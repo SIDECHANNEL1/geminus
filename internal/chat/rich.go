@@ -9,6 +9,7 @@ package chat
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -181,6 +182,7 @@ func (a *App) attach(lv *live, lines <-chan string) {
 	a.sentAt = map[string]time.Time{}
 	a.shownTurn = map[string]bool{}
 	a.turnPrompt = map[string]string{}
+	a.resetTurnTracking()
 	a.notifyResetTurnState()
 	who, where := oneLine(a.Profile.Human), "Honcho workspace "+oneLine(a.Profile.Workspace)
 	if lv.banner != nil {
@@ -224,6 +226,8 @@ func (a *App) sync() {
 		v.defaultEffort = oneLine(a.harness.DefaultFor("effort"))
 		v.defaultMode = oneLine(a.harness.DefaultFor("mode"))
 	}
+	runningID, _, runningNum := a.runningTurn()
+	v.runningTurn = runningNum
 	// The line above the box follows the prompt that has waited longest.
 	for id := range a.sentAt {
 		if !a.waiting[id] {
@@ -240,6 +244,19 @@ func (a *App) sync() {
 			v.since, v.running = at, a.state[id] == wire.StateRunning
 		}
 		v.waiting++
+		if runningID != "" && id != runningID {
+			if a.steerOf[id] != "" && a.delivery[id] == "" {
+				v.steering++
+			} else {
+				v.queuedAfter++
+			}
+		}
+	}
+	if runningID != "" {
+		v.running = true
+		if at, ok := a.sentAt[runningID]; ok {
+			v.since = at
+		}
 	}
 	v.toolActivity = a.streamActivity()
 	a.live.set(v)
@@ -277,8 +294,19 @@ func (a *App) loopLive() {
 			if line == "" || line == cancelled {
 				continue
 			}
+			if a.session != "" && len(a.waiting) > 0 && !isGeminusCommand(line) && a.pendingAsk == nil {
+				a.refreshWaitingForInput()
+			}
 			a.echoPrompt(line)
-			if err := a.handle(line); err != nil {
+			orphanTag := a.pendingHeaderTag
+			a.skipPreSendPoll = true
+			err := a.handle(line)
+			a.skipPreSendPoll = false
+			a.pendingHeaderTag = ""
+			if err != nil {
+				if orphanTag != "" && a.live != nil && !a.clawdEnabled() {
+					a.live.replaceTaggedLine(orphanTag, a.formatPromptBanner("you"))
+				}
 				a.Out.line(a.Out.fail("✗ " + err.Error()))
 			}
 			if a.restarting || a.switchToPeer != "" {
@@ -365,7 +393,12 @@ func (a *App) echoPrompt(text string) {
 			return
 		}
 	}
-	if a.live != nil && !isGeminusCommand(text) {
+	isPrompt := !isGeminusCommand(text)
+	steerTurn := 0
+	if isPrompt && a.pendingAsk == nil {
+		_, _, steerTurn = a.runningTurn()
+	}
+	if a.live != nil && isPrompt {
 		prompt := text
 		if strings.HasPrefix(prompt, "//") {
 			prompt = prompt[1:]
@@ -373,6 +406,7 @@ func (a *App) echoPrompt(text string) {
 		a.live.setPrompt(prompt)
 	}
 	a.Out.line("")
+	a.pendingHeaderTag = ""
 	if a.clawdEnabled() {
 		for i, line := range strings.Split(text, "\n") {
 			mark := "  "
@@ -381,10 +415,31 @@ func (a *App) echoPrompt(text string) {
 			}
 			a.Out.line(mark + sanitize(line))
 		}
+		if isPrompt && steerTurn > 0 {
+			hdr := a.Out.dim(fmt.Sprintf("  ⎿  steering turn %d", steerTurn))
+			a.Out.line(hdr)
+			if a.live != nil {
+				a.nextHeaderSeq++
+				tag := fmt.Sprintf("steer-hdr-%d", a.nextHeaderSeq)
+				a.live.tagLine(tag, hdr)
+				a.pendingHeaderTag = tag
+			}
+		}
 		return
 	}
-	if !isGeminusCommand(text) {
-		a.Out.line(a.Out.dim("── ") + a.Out.accent("you") + a.Out.dim(" ────────────────────────────"))
+	if isPrompt {
+		if steerTurn > 0 {
+			hdr := a.formatPromptBanner(fmt.Sprintf("you · steering turn %d", steerTurn))
+			a.Out.line(hdr)
+			if a.live != nil {
+				a.nextHeaderSeq++
+				tag := fmt.Sprintf("steer-hdr-%d", a.nextHeaderSeq)
+				a.live.tagLine(tag, hdr)
+				a.pendingHeaderTag = tag
+			}
+		} else {
+			a.Out.line(a.Out.dim("── ") + a.Out.accent("you") + a.Out.dim(" ────────────────────────────"))
+		}
 	}
 	for i, line := range strings.Split(text, "\n") {
 		mark := a.Out.dim("│ ")

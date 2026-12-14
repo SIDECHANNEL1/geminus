@@ -116,6 +116,7 @@ func (a *App) handle(line string) error {
 		a.tuning = a.defaultTuning(a.cur.Name, *a.harness)
 		a.shown, a.waiting, a.state = map[string]bool{}, map[string]bool{}, map[string]string{}
 		a.shownTurn, a.turnPrompt = map[string]bool{}, map[string]string{}
+		a.resetTurnTracking()
 		a.resetAskState()
 		a.notifyResetTurnState()
 		if a.live != nil {

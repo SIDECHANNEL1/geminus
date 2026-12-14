@@ -63,8 +63,238 @@ func sessionInfo(s honcho.Session) (wire.Session, bool) {
 	return info, true
 }
 
+func (a *App) resetTurnTracking() {
+	a.turnOrder = nil
+	a.turnNum = map[string]int{}
+	a.turnNonce = map[string]string{}
+	a.turnByNonce = map[string]string{}
+	a.steerOf = map[string]string{}
+	a.delivery = map[string]string{}
+	a.announcedFallback = map[string]bool{}
+	a.pendingHeaderTag = ""
+	a.steerHeaderTag = map[string]string{}
+	a.remoteSteer = map[string]bool{}
+}
+
+func (a *App) ensureTurnTracking() {
+	if a.turnNum == nil {
+		a.turnNum = map[string]int{}
+	}
+	if a.turnNonce == nil {
+		a.turnNonce = map[string]string{}
+	}
+	if a.turnByNonce == nil {
+		a.turnByNonce = map[string]string{}
+	}
+	if a.steerOf == nil {
+		a.steerOf = map[string]string{}
+	}
+	if a.delivery == nil {
+		a.delivery = map[string]string{}
+	}
+	if a.announcedFallback == nil {
+		a.announcedFallback = map[string]bool{}
+	}
+	if a.steerHeaderTag == nil {
+		a.steerHeaderTag = map[string]string{}
+	}
+	if a.remoteSteer == nil {
+		a.remoteSteer = map[string]bool{}
+	}
+	if a.turnPrompt == nil {
+		a.turnPrompt = map[string]string{}
+	}
+}
+
+func (a *App) assignTurnNum(id string) int {
+	a.ensureTurnTracking()
+	if id == "" {
+		return 0
+	}
+	if n := a.turnNum[id]; n > 0 {
+		return n
+	}
+	a.turnOrder = append(a.turnOrder, id)
+	n := len(a.turnOrder)
+	a.turnNum[id] = n
+	return n
+}
+
+func (a *App) recordPromptRecord(id, nonce, steerTarget, text string) {
+	a.ensureTurnTracking()
+	if id == "" {
+		return
+	}
+	if text != "" {
+		a.turnPrompt[id] = text
+	}
+	if nonce != "" {
+		a.turnNonce[id] = nonce
+		a.turnByNonce[nonce] = id
+	}
+	if steerTarget != "" {
+		a.steerOf[id] = steerTarget
+	} else {
+		a.assignTurnNum(id)
+	}
+}
+
+func (a *App) targetTurnNum(steerTarget string) int {
+	if steerTarget == "" || a.turnByNonce == nil || a.turnNum == nil {
+		return 0
+	}
+	if id := a.turnByNonce[steerTarget]; id != "" {
+		return a.turnNum[id]
+	}
+	return 0
+}
+
+// runningTurn returns the oldest waiting turn currently in StateRunning, if any.
+func (a *App) runningTurn() (id, nonce string, num int) {
+	if len(a.waiting) == 0 || a.state == nil {
+		return "", "", 0
+	}
+	for _, candidate := range a.turnOrder {
+		if a.waiting[candidate] && a.state[candidate] == wire.StateRunning {
+			if n := a.turnNonce[candidate]; n != "" {
+				return candidate, n, a.turnNum[candidate]
+			}
+		}
+	}
+	var bestID string
+	var bestAt time.Time
+	for candidate := range a.waiting {
+		if a.state[candidate] != wire.StateRunning {
+			continue
+		}
+		if a.turnNonce == nil || a.turnNonce[candidate] == "" {
+			continue
+		}
+		at := a.sentAt[candidate]
+		if bestID == "" || (!at.IsZero() && (bestAt.IsZero() || at.Before(bestAt))) || (at.Equal(bestAt) && candidate < bestID) {
+			bestID, bestAt = candidate, at
+		}
+	}
+	if bestID == "" {
+		return "", "", 0
+	}
+	return bestID, a.turnNonce[bestID], a.turnNum[bestID]
+}
+
+func (a *App) refreshWaitingForInput() {
+	if a.Honcho == nil || a.session == "" || len(a.waiting) == 0 {
+		return
+	}
+	_, _, err := a.poll("")
+	a.linked(err)
+}
+
+func (a *App) formatPromptBanner(label string) string {
+	fill := max(31-textWidth(label), 2)
+	return a.Out.dim("── ") + a.Out.accent(label) + a.Out.dim(" "+strings.Repeat("─", fill))
+}
+
+func (a *App) updateSteerHeader(msgID, steerTarget, outcome string) {
+	if a.live == nil || a.steerHeaderTag == nil {
+		return
+	}
+	tag := a.steerHeaderTag[msgID]
+	if tag == "" {
+		return
+	}
+	target := "running turn"
+	if n := a.targetTurnNum(steerTarget); n > 0 {
+		target = fmt.Sprintf("turn %d", n)
+	}
+	var status string
+	switch outcome {
+	case wire.StateSteered:
+		status = "steered " + target
+	case wire.DeliveryQueued:
+		status = "queued after " + target
+	case wire.StateRefused:
+		status = "refused steer for " + target
+	default:
+		return
+	}
+	remote := a.remoteSteer != nil && a.remoteSteer[msgID]
+	if a.clawdEnabled() {
+		if remote {
+			a.live.replaceTaggedLine(tag, a.Out.dim("  ⎿  another client · "+status))
+		} else {
+			a.live.replaceTaggedLine(tag, a.Out.dim("  ⎿  "+status))
+		}
+		return
+	}
+	label := "you · " + status
+	if remote {
+		label = "you (another geminus · " + status + ")"
+	}
+	a.live.replaceTaggedLine(tag, a.formatPromptBanner(label))
+}
+
+func (a *App) restoreRunningTurnPrompt(steerTarget string) {
+	if a.live == nil || steerTarget == "" || a.turnByNonce == nil || a.turnPrompt == nil {
+		return
+	}
+	targetID := a.turnByNonce[steerTarget]
+	if targetID != "" && a.waiting[targetID] {
+		if p := a.turnPrompt[targetID]; p != "" {
+			a.live.setPrompt(p)
+		}
+	}
+}
+
+func (a *App) announceSteerDelivered(steerTarget string) {
+	target := "running turn"
+	if n := a.targetTurnNum(steerTarget); n > 0 {
+		target = fmt.Sprintf("turn %d", n)
+	}
+	if a.clawdEnabled() {
+		a.Out.line(a.Out.dim("  ⎿  steered into " + target))
+		return
+	}
+	a.Out.line(a.Out.dim("↳ steered into " + target))
+}
+
+func (a *App) announceSteerFallback(steerTarget, detail string) {
+	prefix := "queued as next turn"
+	if n := a.targetTurnNum(steerTarget); n > 0 {
+		prefix = fmt.Sprintf("queued after turn %d", n)
+	}
+	reason := oneLine(detail)
+	for _, tail := range []string{"; queued as next turn", "; running as next turn"} {
+		if strings.HasSuffix(strings.ToLower(reason), tail) {
+			reason = strings.TrimSpace(reason[:len(reason)-len(tail)])
+		}
+	}
+	leadWidth := 2 // "! "
+	if a.clawdEnabled() {
+		leadWidth = 5 // "  ⎿  "
+	}
+	if a.live != nil && reason != "" {
+		room := a.live.viewportWidth() - leadWidth - textWidth(prefix) - 3 // " ()"
+		if room < 10 {
+			reason = ""
+		} else if textWidth(reason) > room {
+			reason = clipWidth(reason, room)
+		}
+	}
+	msg := prefix
+	if reason != "" {
+		msg = fmt.Sprintf("%s (%s)", prefix, reason)
+	}
+	if a.clawdEnabled() {
+		a.Out.line(a.Out.warn("  ⎿  " + msg))
+		return
+	}
+	a.Out.line(a.Out.warn("! " + msg))
+}
+
 // say sends one prompt, word for word, and shows the answer as it arrives.
 func (a *App) say(text string) error {
+	hdrTag := a.pendingHeaderTag
+	a.pendingHeaderTag = ""
 	if a.cur == nil || a.harness == nil {
 		return errors.New("nothing was sent: pick a persona first (/persona)")
 	}
@@ -91,24 +321,40 @@ func (a *App) say(text string) error {
 	// Publish presence before posting the prompt so a resident bridge sees us
 	// attached immediately if the turn asks a permission question.
 	a.publishPresence(a.presenceSession != a.session)
+	if !a.skipPreSendPoll && a.session != "" && len(a.waiting) > 0 {
+		a.refreshWaitingForInput()
+	}
+	_, runningNonce, runningNum := a.runningTurn()
 	nonce, err := randomHex(16)
 	if err != nil {
 		return err
 	}
 	ts := a.Now().Unix()
 	label := wire.PromptLabel(a.session, a.cur.Name, a.harness.ID, a.Profile.Human, nonce, a.cwd, a.tuning)
+	if runningNonce != "" {
+		label = wire.SteerLabel(a.session, a.cur.Name, a.harness.ID, a.Profile.Human, nonce, runningNonce, a.cwd, a.tuning)
+	}
 	sig, sigAlg := a.humanAuth().Sign(text, label, ts)
-	prompt := wire.Message{V: 1, Role: wire.RolePrompt, TS: ts, Nonce: nonce, State: wire.StateQueued,
+	prompt := wire.Message{V: 1, Role: wire.RolePrompt, TS: ts, Nonce: nonce, Steer: runningNonce, State: wire.StateQueued,
 		Model: a.tuning.Model, Effort: a.tuning.Effort, Mode: a.tuning.Mode, Sig: sig, SigAlg: sigAlg}
 	stored, err := a.Honcho.Post(ctx, a.session, a.Profile.Human, text, map[string]any{wire.Kind: prompt})
 	if err != nil {
 		return fmt.Errorf("nothing was sent: %w", err)
 	}
-	a.shown[stored.ID], a.waiting[stored.ID] = true, true
-	if a.turnPrompt == nil {
-		a.turnPrompt = map[string]string{}
+	if a.shown == nil {
+		a.shown = map[string]bool{}
 	}
-	a.turnPrompt[stored.ID] = text
+	if a.waiting == nil {
+		a.waiting = map[string]bool{}
+	}
+	if a.state == nil {
+		a.state = map[string]string{}
+	}
+	a.shown[stored.ID], a.waiting[stored.ID] = true, true
+	a.recordPromptRecord(stored.ID, nonce, runningNonce, text)
+	if runningNonce != "" && hdrTag != "" {
+		a.steerHeaderTag[stored.ID] = hdrTag
+	}
 	// The mark is what the bridge looks for. Without it the prompt is
 	// stored but nobody picks it up, so say exactly that.
 	if err := a.Honcho.SetSessionMetadata(ctx, a.session, wire.SessionMetadata(a.meta(a.session, a.title, true))); err != nil {
@@ -116,6 +362,13 @@ func (a *App) say(text string) error {
 	}
 	a.state[stored.ID] = wire.StateQueued
 	note := "recorded in Honcho for " + a.cur.Name
+	if runningNonce != "" {
+		if runningNum > 0 {
+			note = fmt.Sprintf("steering turn %d on %s", runningNum, a.cur.Name)
+		} else {
+			note = "steering running turn on " + a.cur.Name
+		}
+	}
 	rang := a.cur.endpoint != "" && wire.Ring(a.ctx, a.Honcho.HTTP(), a.cur.endpoint) == nil
 	if rang {
 		note += " · doorbell rung"
@@ -123,6 +376,9 @@ func (a *App) say(text string) error {
 	if a.live != nil {
 		// The line above the box says how far the prompt got, and the box
 		// takes the next one meanwhile: the answer shows when it arrives.
+		if a.sentAt == nil {
+			a.sentAt = map[string]time.Time{}
+		}
 		a.sentAt[stored.ID], a.rang = a.Now(), rang
 		a.notifyWorking(stored.ID, "", "")
 		return nil
@@ -226,7 +482,7 @@ func (a *App) poll(turn string) (done, printed bool, err error) {
 		}
 		switch meta.Role {
 		case wire.RolePrompt:
-			if meta.State == wire.StateDone || meta.State == wire.StateFailed || meta.State == wire.StateRefused {
+			if meta.State == wire.StateDone || meta.State == wire.StateFailed || meta.State == wire.StateRefused || meta.State == wire.StateSteered {
 				finishedTurns[m.ID] = true
 			}
 		case wire.RoleAnswer:
@@ -259,22 +515,69 @@ func (a *App) poll(turn string) (done, printed bool, err error) {
 				}
 				// Typed in geminus on another computer.
 				a.waiting[m.ID] = true
-				if a.turnPrompt == nil {
-					a.turnPrompt = map[string]string{}
-				}
-				a.turnPrompt[m.ID] = m.Content
+				a.recordPromptRecord(m.ID, meta.Nonce, meta.Steer, m.Content)
 				if a.live != nil {
 					a.live.setPrompt(m.Content)
 					a.Out.line("")
 					if a.clawdEnabled() {
 						a.Out.line(a.Out.bold("❯") + " " + sanitize(m.Content))
+						if meta.Steer != "" {
+							target := "running turn"
+							if n := a.targetTurnNum(meta.Steer); n > 0 {
+								target = fmt.Sprintf("turn %d", n)
+							}
+							hdr := a.Out.dim("  ⎿  another client · steering " + target)
+							a.Out.line(hdr)
+							tag := "remote-steer-hdr-" + m.ID
+							a.live.tagLine(tag, hdr)
+							a.steerHeaderTag[m.ID] = tag
+							a.remoteSteer[m.ID] = true
+						}
 					} else {
-						a.Out.line(a.Out.dim("── ") + a.Out.accent("you (another geminus)") + a.Out.dim(" ──────────"))
+						whoLabel := "you (another geminus)"
+						if meta.Steer != "" {
+							target := "running turn"
+							if n := a.targetTurnNum(meta.Steer); n > 0 {
+								target = fmt.Sprintf("turn %d", n)
+							}
+							whoLabel = "you (another geminus · steering " + target + ")"
+						}
+						hdr := a.formatPromptBanner(whoLabel)
+						a.Out.line(hdr)
+						if meta.Steer != "" {
+							tag := "remote-steer-hdr-" + m.ID
+							a.live.tagLine(tag, hdr)
+							a.steerHeaderTag[m.ID] = tag
+							a.remoteSteer[m.ID] = true
+						}
 						a.Out.line(a.Out.accent("❯ ") + a.Out.bold(sanitize(m.Content)))
 					}
 					a.notifyWorking(m.ID, "", "")
 				} else {
-					a.Out.line(a.Out.dim("you, from another geminus: ") + sanitize(m.Content))
+					if meta.Steer != "" {
+						target := "running turn"
+						if n := a.targetTurnNum(meta.Steer); n > 0 {
+							target = fmt.Sprintf("turn %d", n)
+						}
+						a.Out.line(a.Out.dim("you, from another geminus (steering "+target+"): ") + sanitize(m.Content))
+					} else {
+						a.Out.line(a.Out.dim("you, from another geminus: ") + sanitize(m.Content))
+					}
+				}
+			} else if (a.turnNonce == nil || a.turnNonce[m.ID] == "") && meta.Nonce != "" && a.own(m, meta) {
+				a.recordPromptRecord(m.ID, meta.Nonce, meta.Steer, m.Content)
+			}
+			if a.waiting[m.ID] && meta.Steer != "" && meta.State != wire.StateRefused && meta.State != wire.StateSteered &&
+				(meta.Delivery == wire.DeliveryQueued || meta.State == wire.StateRunning || meta.State == wire.StateDone || meta.State == wire.StateFailed) {
+				a.ensureTurnTracking()
+				if !a.announcedFallback[m.ID] {
+					a.announcedFallback[m.ID] = true
+					a.delivery[m.ID] = wire.DeliveryQueued
+					a.assignTurnNum(m.ID)
+					a.updateSteerHeader(m.ID, meta.Steer, wire.DeliveryQueued)
+					a.restoreRunningTurnPrompt(meta.Steer)
+					a.announceSteerFallback(meta.Steer, meta.Detail)
+					printed = true
 				}
 			}
 			if !a.waiting[m.ID] || a.state[m.ID] == meta.State {
@@ -289,10 +592,29 @@ func (a *App) poll(turn string) (done, printed bool, err error) {
 				} else {
 					a.notifyWorking(m.ID, "", "")
 				}
+			case wire.StateSteered:
+				a.ensureTurnTracking()
+				a.delivery[m.ID] = wire.DeliverySteered
+				a.updateSteerHeader(m.ID, meta.Steer, wire.StateSteered)
+				a.restoreRunningTurnPrompt(meta.Steer)
+				a.announceSteerDelivered(meta.Steer)
+				delete(a.waiting, m.ID)
+				printed = true
+				done = done || m.ID == turn
 			case wire.StateRefused:
-				a.Out.line(a.Out.fail(fmt.Sprintf("✗ %s refused the prompt: %s", a.cur.Name, oneLine(meta.Detail))))
-				if hint := wire.RefusalHint(a.cur.Name, a.cur.Card, meta.Detail, len(a.humanAuth().Priv) > 0); hint != "" {
-					a.Out.line(a.Out.warn("! " + hint))
+				if meta.Steer != "" {
+					a.ensureTurnTracking()
+					a.updateSteerHeader(m.ID, meta.Steer, wire.StateRefused)
+					a.restoreRunningTurnPrompt(meta.Steer)
+					a.Out.line(a.Out.fail(fmt.Sprintf("✗ %s refused the steer: %s", a.cur.Name, oneLine(meta.Detail))))
+					if hint := wire.SteerRefusalHint(a.cur.Name, a.cur.Card, meta.Detail, len(a.humanAuth().Priv) > 0); hint != "" {
+						a.Out.line(a.Out.warn("! " + hint))
+					}
+				} else {
+					a.Out.line(a.Out.fail(fmt.Sprintf("✗ %s refused the prompt: %s", a.cur.Name, oneLine(meta.Detail))))
+					if hint := wire.RefusalHint(a.cur.Name, a.cur.Card, meta.Detail, len(a.humanAuth().Priv) > 0); hint != "" {
+						a.Out.line(a.Out.warn("! " + hint))
+					}
 				}
 				delete(a.waiting, m.ID)
 				a.notifyError(m.ID, "refused: "+oneLine(meta.Detail))
@@ -432,6 +754,7 @@ func (a *App) letGo() {
 	a.session, a.title = "", ""
 	a.shown, a.waiting, a.state = map[string]bool{}, map[string]bool{}, map[string]string{}
 	a.shownTurn, a.turnPrompt = map[string]bool{}, map[string]string{}
+	a.resetTurnTracking()
 	a.resetAskState()
 	a.resetStreamTurns()
 	a.notifyResetTurnState()
@@ -450,10 +773,17 @@ func (a *App) genuine(m honcho.Message, meta wire.Message) bool {
 }
 
 // own reports whether a prompt message was signed by the owner for this
-// conversation, harness and directory, with the settings it carries.
+// conversation, harness and directory, with the settings and optional steer
+// target it carries.
 func (a *App) own(m honcho.Message, meta wire.Message) bool {
-	label := wire.PromptLabel(a.session, a.cur.Name, a.harness.ID, a.Profile.Human, meta.Nonce, a.cwd,
-		wire.Tuning{Model: meta.Model, Effort: meta.Effort, Mode: meta.Mode})
+	tuning := wire.Tuning{Model: meta.Model, Effort: meta.Effort, Mode: meta.Mode}
+	label := wire.PromptLabel(a.session, a.cur.Name, a.harness.ID, a.Profile.Human, meta.Nonce, a.cwd, tuning)
+	if meta.Steer != "" {
+		if !wire.ValidSteerTarget(meta.Steer) {
+			return false
+		}
+		label = wire.SteerLabel(a.session, a.cur.Name, a.harness.ID, a.Profile.Human, meta.Nonce, meta.Steer, a.cwd, tuning)
+	}
 	return m.PeerID == a.Profile.Human && a.humanAuth().Verify(m.Content, label, meta.TS, meta.Sig, meta.SigAlg)
 }
 
@@ -741,6 +1071,7 @@ func (a *App) resume(want string) error {
 	a.tuning = wire.Tuning{Model: info.Model, Effort: info.Effort, Mode: info.Mode}
 	a.shown, a.waiting, a.state = map[string]bool{}, map[string]bool{}, map[string]string{}
 	a.shownTurn, a.turnPrompt = map[string]bool{}, map[string]string{}
+	a.resetTurnTracking()
 	a.resetAskState()
 	a.resetStreamTurns()
 	a.notifyResetTurnState()
@@ -772,7 +1103,7 @@ func (a *App) resume(want string) error {
 		}
 		switch meta.Role {
 		case wire.RolePrompt:
-			if meta.State == wire.StateDone || meta.State == wire.StateFailed || meta.State == wire.StateRefused {
+			if meta.State == wire.StateDone || meta.State == wire.StateFailed || meta.State == wire.StateRefused || meta.State == wire.StateSteered {
 				finishedTurns[m.ID] = true
 			}
 		case wire.RoleAnswer:
@@ -794,11 +1125,38 @@ func (a *App) resume(want string) error {
 		a.shown[m.ID] = true
 		switch {
 		case meta.Role == wire.RolePrompt && a.own(m, meta):
-			a.turnPrompt[m.ID] = m.Content
+			a.recordPromptRecord(m.ID, meta.Nonce, meta.Steer, m.Content)
+			if meta.Delivery != "" {
+				a.delivery[m.ID] = meta.Delivery
+			}
+			steerNote := ""
+			if meta.Steer != "" {
+				target := "turn"
+				if n := a.targetTurnNum(meta.Steer); n > 0 {
+					target = fmt.Sprintf("turn %d", n)
+				}
+				switch {
+				case meta.State == wire.StateSteered || meta.Delivery == wire.DeliverySteered:
+					steerNote = "steered " + target
+				case meta.Delivery == wire.DeliveryQueued || meta.State == wire.StateRunning || meta.State == wire.StateDone || meta.State == wire.StateFailed:
+					a.announcedFallback[m.ID] = true
+					a.assignTurnNum(m.ID)
+					steerNote = "queued after " + target
+				case meta.State == wire.StateRefused:
+					steerNote = "refused steer for " + target
+				default:
+					steerNote = "steering " + target
+				}
+			}
 			if a.live != nil {
 				a.live.setPrompt(m.Content)
 				a.Out.line("")
-				a.Out.line(a.Out.dim("── ") + a.Out.accent("you") + a.Out.dim(" ────────────────────────────"))
+				header := "you"
+				if steerNote != "" {
+					header = "you · " + steerNote
+				}
+				fill := max(31-textWidth(header), 2)
+				a.Out.line(a.Out.dim("── ") + a.Out.accent(header) + a.Out.dim(" "+strings.Repeat("─", fill)))
 				for i, line := range strings.Split(m.Content, "\n") {
 					mark := a.Out.dim("│ ")
 					if i == 0 {
@@ -806,6 +1164,8 @@ func (a *App) resume(want string) error {
 					}
 					a.Out.line(mark + a.Out.bold(sanitize(line)))
 				}
+			} else if steerNote != "" {
+				a.Out.line(a.Out.dim("you ("+steerNote+"): ") + sanitize(m.Content))
 			} else {
 				a.Out.line(a.Out.dim("you: ") + sanitize(m.Content))
 			}

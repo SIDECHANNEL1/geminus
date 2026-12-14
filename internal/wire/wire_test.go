@@ -354,3 +354,101 @@ func TestEd25519HumanAuthSeparatesTrustFromGroupSecret(t *testing.T) {
 		t.Fatalf("ed25519 defaults failed: %+v %d %v", gotD, saved, ok)
 	}
 }
+
+func TestSteerLabelIsBoundToTargetTurnAndDisjointFromPromptLabel(t *testing.T) {
+	bare := SteerLabel("s1", "mirai", "hermes", "h1karu", "steer-1", "turn-1", "", Tuning{})
+	wantPrefix := "geminus-prompt:s1:mirai:hermes:h1karu:steer-1:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855:steer:"
+	if !strings.HasPrefix(bare, wantPrefix) || len(bare) != len(wantPrefix)+64 {
+		t.Fatalf("unexpected bare SteerLabel format: %q", bare)
+	}
+	tuned := Tuning{Model: "opus", Effort: "high", Mode: "accept-edits"}
+	label := SteerLabel("s1", "mirai", "hermes", "h1karu", "steer-1", "turn-1", "/work", tuned)
+	sig := Sign(secret(), "focus on parser.go", label, 1795000100)
+	if !Verify(secret(), "focus on parser.go", label, 1795000100, sig) {
+		t.Fatal("SteerLabel signature rejected for its own inputs")
+	}
+	// Stripping steer metadata (checking PromptLabel) must never verify, even with empty targetNonce.
+	plain := PromptLabel("s1", "mirai", "hermes", "h1karu", "steer-1", "/work", tuned)
+	if Verify(secret(), "focus on parser.go", plain, 1795000100, sig) {
+		t.Error("a steer signature verified as an unbound prompt")
+	}
+	plainSig := Sign(secret(), "focus on parser.go", plain, 1795000100)
+	if Verify(secret(), "focus on parser.go", SteerLabel("s1", "mirai", "hermes", "h1karu", "steer-1", "", "/work", tuned), 1795000100, plainSig) {
+		t.Error("a plain prompt signature verified as a steer")
+	}
+	for name, other := range map[string]string{
+		"other target turn": SteerLabel("s1", "mirai", "hermes", "h1karu", "steer-1", "turn-2", "/work", tuned),
+		"other steer nonce": SteerLabel("s1", "mirai", "hermes", "h1karu", "steer-2", "turn-1", "/work", tuned),
+		"other session":     SteerLabel("s2", "mirai", "hermes", "h1karu", "steer-1", "turn-1", "/work", tuned),
+		"other persona":     SteerLabel("s1", "sibyl", "hermes", "h1karu", "steer-1", "turn-1", "/work", tuned),
+		"other program":     SteerLabel("s1", "mirai", "claude", "h1karu", "steer-1", "turn-1", "/work", tuned),
+		"other author":      SteerLabel("s1", "mirai", "hermes", "other", "steer-1", "turn-1", "/work", tuned),
+		"other cwd":         SteerLabel("s1", "mirai", "hermes", "h1karu", "steer-1", "turn-1", "/tmp", tuned),
+		"no tuning":         SteerLabel("s1", "mirai", "hermes", "h1karu", "steer-1", "turn-1", "/work", Tuning{}),
+	} {
+		if Verify(secret(), "focus on parser.go", other, 1795000100, sig) {
+			t.Errorf("steer signature accepted for %s", name)
+		}
+	}
+
+	// Ed25519 human auth binds SteerLabel identically.
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := HumanAuth{Priv: priv, Pub: pub, RequireEd25519: true}
+	edSig, edAlg := auth.Sign("focus on parser.go", label, 1795000100)
+	if !auth.Verify("focus on parser.go", label, 1795000100, edSig, edAlg) {
+		t.Fatal("Ed25519 SteerLabel signature rejected")
+	}
+	if auth.Verify("focus on parser.go", plain, 1795000100, edSig, edAlg) {
+		t.Error("Ed25519 steer signature verified as plain PromptLabel")
+	}
+
+	for _, good := range []string{"n1", "0123456789abcdef0123456789abcdef", "550e8400-e29b-41d4-a716-446655440000"} {
+		if !ValidSteerTarget(good) {
+			t.Errorf("ValidSteerTarget(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{"", " ", "a b", "n1\nn2", "n1\t", "\xc3\xa9", strings.Repeat("a", 129)} {
+		if ValidSteerTarget(bad) {
+			t.Errorf("ValidSteerTarget(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestNodeCardSteerCapabilityMustBeSignedInCaps(t *testing.T) {
+	makeCard := func(peer string, caps []string, signCaps bool) json.RawMessage {
+		var c NodeCard
+		_ = json.Unmarshal(card(peer, "hermes", "claude"), &c)
+		c.Harnesses[0].Steer = true
+		c.Harnesses[1].Steer = true
+		c.Proto = ProtocolVersion
+		c.BridgeVersion = "0.12.2"
+		c.Capabilities = caps
+		if signCaps {
+			c.CapsSig = Sign(secret(), CapsText(c.Proto, c.BridgeVersion, c.Capabilities), CapsLabel(peer), c.TS)
+		}
+		raw, _ := json.Marshal(c)
+		return raw
+	}
+
+	// Only the program with "steer:<id>" covered by CapsSig keeps Steer == true.
+	got, ok := ParseNodeCard(secret(), "mirai", makeCard("mirai", []string{CapSteer, "steer:hermes"}, true))
+	if !ok || !got.HasCapability(CapSteer) || !got.Harnesses[0].Steer || got.Harnesses[1].Steer {
+		t.Fatalf("verified steer card = %+v, %v", got, ok)
+	}
+
+	// Unsigned Steer: true fields in JSON are cleared when CapsSig is missing or omits steer:<id>.
+	unsigned, ok := ParseNodeCard(secret(), "mirai", makeCard("mirai", []string{CapSteer, "steer:hermes"}, false))
+	if !ok || unsigned.HasCapability(CapSteer) || unsigned.Harnesses[0].Steer || unsigned.Harnesses[1].Steer {
+		t.Fatalf("unsigned steer claim survived ParseNodeCard: %+v", unsigned)
+	}
+
+	if hint := SteerRefusalHint("mirai", unsigned, "the signature does not verify", false); !strings.Contains(hint, "older geminish") {
+		t.Errorf("SteerRefusalHint for older bridge = %q", hint)
+	}
+	if hint := SteerRefusalHint("mirai", got, "the target turn does not exist", false); hint != "" {
+		t.Errorf("SteerRefusalHint for steer-capable bridge = %q, want empty", hint)
+	}
+}

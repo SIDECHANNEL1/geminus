@@ -176,6 +176,7 @@ func (a *App) selectPersona(name string) error {
 	a.cwd = a.defaults.Personas[p.Name].CWD
 	a.lastCwd, a.wasElsewhere = "", false
 	a.shown, a.waiting, a.state = map[string]bool{}, map[string]bool{}, map[string]string{}
+	a.resetTurnTracking()
 	if a.Out != nil {
 		for _, w := range wire.CheckBridgeCompatibility(p.Name, p.Card, len(a.humanAuth().Priv) > 0) {
 			a.Out.line(a.Out.warn("! " + w))
@@ -239,6 +240,7 @@ func (a *App) useHarness(id string) error {
 			a.harness, a.session, a.title = &h, "", ""
 			a.tuning = a.defaultTuning(p.Name, h)
 			a.shown, a.waiting, a.state = map[string]bool{}, map[string]bool{}, map[string]string{}
+			a.resetTurnTracking()
 			return nil
 		}
 	}
