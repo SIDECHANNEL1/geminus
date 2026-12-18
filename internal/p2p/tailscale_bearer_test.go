@@ -148,8 +148,8 @@ func TestTailscaleDriverRegisteredAndValidation(t *testing.T) {
 		})
 	}
 
-	t.Setenv("TEST_GEMINUS_TS_KEY", "tskey-auth-test-value")
-	if got := resolveTailscaleAuthKey(TransportSpec{AuthKeyEnv: "TEST_GEMINUS_TS_KEY"}); got != "tskey-auth-test-value" {
+	t.Setenv("TEST_GEMINUS_TS_KEY", "test-auth-key-placeholder")
+	if got := resolveTailscaleAuthKey(TransportSpec{AuthKeyEnv: "TEST_GEMINUS_TS_KEY"}); got != "test-auth-key-placeholder" {
 		t.Fatalf("resolveTailscaleAuthKey=%q", got)
 	}
 }

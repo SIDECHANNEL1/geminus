@@ -475,7 +475,7 @@ func TestTSNetNeedsLoginFailFastAndLockCleanup(t *testing.T) {
 		},
 		{
 			name:    "expired_self_key_timestamp_even_with_auth_key",
-			authKey: "tskey-auth-expired-test",
+			authKey: "auth-key-expired-fixture",
 			statusFn: func(context.Context, int32) (*TailscaleStatus, error) {
 				return &TailscaleStatus{
 					BackendState: "NeedsLogin",
@@ -487,7 +487,7 @@ func TestTSNetNeedsLoginFailFastAndLockCleanup(t *testing.T) {
 		},
 		{
 			name:    "needs_login_timeout_when_auth_key_rejected",
-			authKey: "tskey-auth-rejected-test",
+			authKey: "auth-key-rejected-fixture",
 			statusFn: func(context.Context, int32) (*TailscaleStatus, error) {
 				return &TailscaleStatus{BackendState: "NeedsLogin"}, nil
 			},
