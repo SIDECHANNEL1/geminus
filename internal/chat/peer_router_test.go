@@ -4,11 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,25 +29,122 @@ import (
 	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
-func setupMixedP2PAndHonchoWorld(t *testing.T) (
-	home string,
-	stopAll func(),
-	p2pPeerErr <-chan error,
-) {
+type routerMockTailscalePeer struct {
+	info   p2p.TailscalePeerInfo
+	report p2p.TailscalePathReport
+	err    error
+}
+
+type routerMockTailscaleInspector struct {
+	mu    sync.RWMutex
+	peers map[string]routerMockTailscalePeer
+	byIP  map[netip.Addr]p2p.TailscalePathReport
+}
+
+func newRouterMockTailscaleInspector() *routerMockTailscaleInspector {
+	return &routerMockTailscaleInspector{
+		peers: make(map[string]routerMockTailscalePeer),
+		byIP:  make(map[netip.Addr]p2p.TailscalePathReport),
+	}
+}
+
+func (m *routerMockTailscaleInspector) setPeer(name string, info p2p.TailscalePeerInfo, rep p2p.TailscalePathReport) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := strings.ToLower(strings.TrimSpace(name))
+	m.peers[key] = routerMockTailscalePeer{info: info, report: rep}
+	if info.IP.IsValid() {
+		m.byIP[info.IP.Unmap().WithZone("")] = rep
+	}
+}
+
+func (m *routerMockTailscaleInspector) LocalBindIPs(_ context.Context) ([]netip.Addr, error) {
+	return []netip.Addr{netip.MustParseAddr("100.100.100.1")}, nil
+}
+
+func (m *routerMockTailscaleInspector) ResolvePeer(_ context.Context, peerName, overrideNode string) (p2p.TailscalePeerInfo, error) {
+	target := strings.TrimSpace(overrideNode)
+	if target == "" {
+		target = strings.TrimSpace(peerName)
+	}
+	key := strings.ToLower(target)
+	m.mu.RLock()
+	p, ok := m.peers[key]
+	m.mu.RUnlock()
+	if !ok {
+		return p2p.TailscalePeerInfo{}, p2p.ErrTailscalePeerNotFound
+	}
+	if p.err != nil {
+		return p2p.TailscalePeerInfo{}, p.err
+	}
+	return p.info, nil
+}
+
+func (m *routerMockTailscaleInspector) InspectPeerPath(_ context.Context, peerIP netip.Addr) (p2p.TailscalePathReport, error) {
+	norm := peerIP.Unmap().WithZone("")
+	m.mu.RLock()
+	rep, ok := m.byIP[norm]
+	m.mu.RUnlock()
+	if !ok {
+		return p2p.TailscalePathReport{
+			Kind:             p2p.PathUnknown,
+			PeerIP:           norm,
+			InfeasibleReason: "untracked loopback/test IP",
+			CheckedAt:        time.Now(),
+		}, nil
+	}
+	if rep.CheckedAt.IsZero() {
+		rep.CheckedAt = time.Now()
+	}
+	return rep, nil
+}
+
+func (m *routerMockTailscaleInspector) InspectPeerPathStatusOnly(ctx context.Context, peerIP netip.Addr) (p2p.TailscalePathReport, error) {
+	return m.InspectPeerPath(ctx, peerIP)
+}
+
+type routerWorld struct {
+	home           string
+	honchoRequests *atomic.Int32
+	otaRequests    *atomic.Int32
+	stopAll        func()
+}
+
+func setupRouterZeroHonchoWorld(t *testing.T) *routerWorld {
 	t.Helper()
 	running(t, "0.8.0-beta.6")
-	home = t.TempDir()
+	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv(profile.EnvHermesHome, home)
 	t.Setenv(profile.EnvLocalConfig, filepath.Join(home, "geminus.json"))
 	t.Setenv("HONCHO_API_KEY", "")
 
-	// 1. Start legacy Honcho workspace with two remote peers: sibyl (also P2P) and meari (Honcho-only).
+	// 1. Mock OTA HTTP server with atomic request counter.
+	var otaRequests atomic.Int32
+	otaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otaRequests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Setenv(updates.EnvBase, otaSrv.URL)
+
+	// 2. Legacy Honcho workspace behind a request-counting reverse proxy.
+	// Remote Honcho peers: sibyl (also trusted in P2P) and meari (Honcho-only, untrusted in P2P).
 	srv := honchotest.New("h1karu", "sibyl", "meari", "chrome")
+	backendURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var honchoRequests atomic.Int32
+	proxy := httputil.NewSingleHostReverseProxy(backendURL)
+	honchoProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		honchoRequests.Add(1)
+		proxy.ServeHTTP(w, r)
+	}))
+
 	secretBytes := bytes.Repeat([]byte{0x55}, 32)
 	secretHex := strings.Repeat("55", 32)
 	honchoCfg, _ := json.Marshal(map[string]any{
-		"baseUrl":   srv.URL,
+		"baseUrl":   honchoProxy.URL,
 		"workspace": srv.Workspace,
 		"apiKey":    "test-key",
 		"aiPeer":    "chrome",
@@ -102,164 +207,344 @@ func setupMixedP2PAndHonchoWorld(t *testing.T) (
 		}
 	}()
 
-	// 2. Start a persistent P2P responder for sibyl ONLY (no default_peer set).
-	dir, clientID, peerID, ownerPub, clientKeyPath, peerPubPath, ownerKeyPath := setupP2PTestKeys(t)
-	intro, err := p2pcrypto.PairStaticIntroSecret(peerID, clientID.Public())
+	// 3. Identity-only local P2P keys and two trusted Tailscale peers (mirai + sibyl),
+	// with NO geminus.json transport config.
+	if err := os.MkdirAll(filepath.Join(home, "p2p", "peers"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clientID, err := p2pcrypto.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
-	udpPeer, err := p2p.NewUDPPeerEndpoint("127.0.0.1:0", "", "client", intro)
+	if err := p2pcrypto.SaveIdentity(filepath.Join(home, "p2p", "identity.key"), clientID); err != nil {
+		t.Fatal(err)
+	}
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	cfg := profile.LocalConfig{
-		Channel: updates.ChannelBeta,
-		P2P: &profile.LocalP2PConfig{
-			Identity: clientKeyPath,
-			OwnerKey: ownerKeyPath,
-			StoreDir: filepath.Join(dir, "store"),
-			Peers: map[string]profile.LocalP2PPeer{
-				"sibyl": {
-					Tier:    1,
-					PeerPub: peerPubPath,
-					UDP:     udpPeer.LocalAddr().String(),
-					Runtime: "hermes",
-					CWD:     "/workspace",
-				},
-			},
-		},
-	}
-	if err := profile.SaveLocalConfig(cfg); err != nil {
+	if err := p2pcrypto.WritePrivateFileAtomic(filepath.Join(home, profile.HumanKeyFile), []byte(hex.EncodeToString(ownerPriv.Seed()))); err != nil {
 		t.Fatal(err)
 	}
 
 	p2pCtx, p2pCancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for p2pCtx.Err() == nil {
-			ep, aerr := p2p.AcceptSession(p2pCtx, udpPeer, peerID, []p2pcrypto.PeerPublic{clientID.Public()}, p2pwire.ModeP2PPrivacyTier1, nil)
-			if aerr != nil {
-				if p2pCtx.Err() != nil {
-					return
-				}
-				errCh <- aerr
-				return
-			}
-			_ = ep.ServeOneTurn(p2pCtx, []ed25519.PublicKey{ownerPub}, 25*time.Millisecond, false, func(ctx context.Context, p p2pwire.PromptEnvelope, emit func(string)) (string, error) {
-				out := "P2P_SIBYL:" + p.Payload
+	ins := newRouterMockTailscaleInspector()
+	restoreIns := p2p.SetSystemTailscaleInspector(ins)
+
+	startPeer := func(name, ipStr string, rep p2p.TailscalePathReport) func() {
+		serverID, gerr := p2pcrypto.GenerateIdentity()
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		pubRaw, _ := json.Marshal(serverID.Public())
+		if werr := os.WriteFile(filepath.Join(home, "p2p", "peers", name+".pub.json"), pubRaw, 0o644); werr != nil {
+			t.Fatal(werr)
+		}
+		readyCh := make(chan string, 2)
+		readyW := &testLineWriter{ch: readyCh}
+		prefix := "P2P_" + strings.ToUpper(name) + ":"
+		nodeErr, stopNode := startMultiListenerForTest(
+			p2pCtx,
+			[]p2p.TransportSpec{{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:0"}},
+			serverID,
+			[]p2pcrypto.PeerPublic{clientID.Public()},
+			ownerPub,
+			func(_ context.Context, p p2pwire.PromptEnvelope, emit func(string), _ p2p.AskCallback) (string, error) {
+				out := prefix + p.Payload
 				emit(out)
 				return out, nil
-			})
+			},
+			readyW,
+		)
+		var dialAddr string
+		select {
+		case line := <-readyCh:
+			dialAddr = strings.TrimSpace(strings.TrimPrefix(line, "READY TAILSCALE-SYSTEM "))
+		case nerr := <-nodeErr:
+			t.Fatalf("peer %s listener exited early: %v", name, nerr)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s READY", name)
 		}
-	}()
-
-	stopAll = func() {
-		p2pCancel()
-		_ = udpPeer.Close()
-		wg.Wait()
-		close(stopBridge)
-		srv.Close()
-		close(errCh)
+		ip := netip.MustParseAddr(ipStr)
+		rep.PeerIP = ip
+		rep.PeerHostName = name
+		rep.PeerDNSName = name + ".tailnet.ts.net"
+		ins.setPeer(name, p2p.TailscalePeerInfo{
+			HostName:     name,
+			DNSName:      name + ".tailnet.ts.net",
+			IP:           ip,
+			TailscaleIPs: []netip.Addr{ip},
+			Online:       true,
+			CurAddr:      rep.Endpoint,
+			Relay:        rep.DERPRegionCode,
+			DialAddr:     dialAddr,
+		}, rep)
+		return stopNode
 	}
-	return home, stopAll, errCh
+
+	stopMirai := startPeer("mirai", "100.101.102.10", p2p.TailscalePathReport{
+		Kind:     p2p.PathDirect,
+		Endpoint: "203.0.113.10:41641",
+		Latency:  4200 * time.Microsecond,
+	})
+	stopSibyl := startPeer("sibyl", "100.101.102.20", p2p.TailscalePathReport{
+		Kind:             p2p.PathDERP,
+		DERPRegionCode:   "tok",
+		DERPRegionID:     7,
+		Latency:          28500 * time.Microsecond,
+		InfeasibleReason: "symmetric NAT blocked direct UDP",
+	})
+
+	stopAll := func() {
+		restoreIns()
+		p2pCancel()
+		stopMirai()
+		stopSibyl()
+		close(stopBridge)
+		honchoProxy.Close()
+		srv.Close()
+		otaSrv.Close()
+	}
+
+	return &routerWorld{
+		home:           home,
+		honchoRequests: &honchoRequests,
+		otaRequests:    &otaRequests,
+		stopAll:        stopAll,
+	}
 }
 
-func TestBareGeminusShowsUnifiedPickerInsteadOfHijackingToSoleP2PPeer(t *testing.T) {
-	_, stopAll, _ := setupMixedP2PAndHonchoWorld(t)
-	defer stopAll()
+func TestBareGeminusAndPersonaListZeroHonchoWithTailscaleSummaries(t *testing.T) {
+	w := setupRouterZeroHonchoWorld(t)
+	defer w.stopAll()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// Bare `geminus` with no default_peer MUST prompt to choose between meari and sibyl,
-	// and picking `meari` must seamlessly connect over legacy Honcho.
-	var stdout, stderr bytes.Buffer
-	code := Run(ctx, []string{"--no-ota"}, strings.NewReader("meari\nPING_MEARI\n/quit\n"), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("bare geminus -> meari exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
-	}
-	out := stdout.String()
-	for _, want := range []string{"Personas", "meari", "sibyl", "HONCHO_MEARI:PING_MEARI"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("expected %q in bare geminus output, got:\n%s", want, out)
-		}
-	}
-
-	// Picking `sibyl` from the same bare `geminus` picker must connect over P2P.
-	stdout.Reset()
-	stderr.Reset()
-	code = Run(ctx, []string{"--no-ota"}, strings.NewReader("sibyl\nPING_SIBYL\n/quit\n"), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("bare geminus -> sibyl exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
-	}
-	out = stdout.String()
-	for _, want := range []string{"Personas", "geminus p2p connected", "P2P_SIBYL:PING_SIBYL"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("expected %q in bare geminus P2P output, got:\n%s", want, out)
-		}
-	}
-}
-
-func TestCrossTransportPersonaSwitchingP2PToHonchoAndBack(t *testing.T) {
-	_, stopAll, _ := setupMixedP2PAndHonchoWorld(t)
-	defer stopAll()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	// Start on P2P `sibyl`, run a turn, list /persona (must include `meari`),
-	// switch to Honcho `meari`, execute a turn, switch back to P2P `sibyl`,
-	// execute a P2P turn, then quit.
-	input := strings.Join([]string{
-		"FIRST_P2P",
-		"/persona",
-		"/persona meari",
-		"FROM_P2P_TO_HONCHO",
-		"/persona sibyl",
-		"BACK_TO_P2P",
-		"/quit",
-	}, "\n") + "\n"
-
-	var stdout, stderr bytes.Buffer
-	code := Run(ctx, []string{"--no-ota", "sibyl"}, strings.NewReader(input), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("cross-transport switch exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
-	}
-	out := stdout.String()
-	for _, want := range []string{
-		"geminus p2p connected",
-		"P2P_SIBYL:FIRST_P2P",
-		"meari",
-		"HONCHO_MEARI:FROM_P2P_TO_HONCHO",
-		"P2P_SIBYL:BACK_TO_P2P",
-		"p2p session closed",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("expected %q in cross-transport output, got:\n%s", want, out)
-		}
-	}
-}
-
-func TestUnifiedPersonaListShowsBothP2PAndHonchoPeers(t *testing.T) {
-	_, stopAll, _ := setupMixedP2PAndHonchoWorld(t)
-	defer stopAll()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
+	// 1. `geminus persona` must stay 100% zero-Honcho, omit Honcho-only `meari`,
+	// and surface local Tailscale direct-vs-DERP path summaries.
 	var stdout, stderr bytes.Buffer
 	code := Run(ctx, []string{"persona"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("geminus persona exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 	}
 	out := stdout.String()
-	for _, want := range []string{"sibyl", "P2P", "meari", "Honcho"} {
+	for _, want := range []string{
+		"Personas (Tailscale P2P)",
+		"mirai",
+		"DIRECT P2P (203.0.113.10:41641, 4.2ms)",
+		"sibyl",
+		"RELAYED via Tailscale DERP (tok#7)",
+		"[P2P]",
+	} {
 		if !strings.Contains(out, want) {
-			t.Fatalf("expected %q in unified persona list, got:\n%s", want, out)
+			t.Fatalf("expected %q in geminus persona output, got:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"meari", "[Honcho]"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("unexpected Honcho leak %q in geminus persona output:\n%s", forbidden, out)
+		}
+	}
+	if got := w.honchoRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 Honcho requests on geminus persona, got %d", got)
+	}
+	if got := w.otaRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 background OTA requests on geminus persona, got %d", got)
+	}
+
+	// 2. Bare `geminus` (with zero CLI flags, including no --no-ota) must present
+	// only trusted Tailscale P2P peers, dial the chosen peer over tailscale-system,
+	// and make zero Honcho and zero background OTA HTTP calls.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(ctx, nil, strings.NewReader("mirai\nPING_MIRAI\n/quit\n"), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("bare geminus -> mirai exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+	}
+	out = stdout.String()
+	for _, want := range []string{
+		"Personas (Tailscale P2P)",
+		"mirai",
+		"sibyl",
+		"tailscale-system",
+		"DIRECT P2P (203.0.113.10:41641, 4.2ms)",
+		"P2P_MIRAI:PING_MIRAI",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in bare geminus output, got:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "meari") {
+		t.Fatalf("bare geminus picker must not show Honcho-only meari:\n%s", out)
+	}
+	if got := w.honchoRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 Honcho requests on bare geminus, got %d", got)
+	}
+	if got := w.otaRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 background OTA requests on bare geminus, got %d", got)
+	}
+
+	// 3. When only a single trusted P2P peer exists locally, bare `geminus`
+	// auto-selects it directly without contacting Honcho.
+	if err := os.Remove(filepath.Join(w.home, "p2p", "peers", "sibyl.pub.json")); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(ctx, nil, strings.NewReader("SOLE_PEER_TURN\n/quit\n"), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("sole-peer bare geminus exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "P2P_MIRAI:SOLE_PEER_TURN") {
+		t.Fatalf("expected P2P_MIRAI:SOLE_PEER_TURN in sole-peer output, got:\n%s", stdout.String())
+	}
+	if got := w.honchoRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 Honcho requests on sole-peer bare geminus, got %d", got)
+	}
+	if got := w.otaRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 background OTA requests on sole-peer bare geminus, got %d", got)
+	}
+}
+
+func TestUnifiedPeerRouterFailsClosedOnUntrustedPeerAndMissingPeersZeroHoncho(t *testing.T) {
+	w := setupRouterZeroHonchoWorld(t)
+	defer w.stopAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Direct `geminus meari` (present in Honcho, absent from <home>/p2p/peers/)
+	// must fail closed (exit 1) with actionable init/trust instructions and 0 Honcho calls.
+	var stdout, stderr bytes.Buffer
+	code := Run(ctx, []string{"meari"}, strings.NewReader("HI\n/quit\n"), &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for untrusted Honcho-only peer meari, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	errText := stderr.String()
+	for _, want := range []string{"fail-closed", "geminus p2p init", "geminus p2p trust meari"} {
+		if !strings.Contains(errText, want) {
+			t.Fatalf("expected %q in fail-closed stderr, got:\n%s", want, errText)
+		}
+	}
+	if got := w.honchoRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 Honcho requests when failing closed on untrusted peer, got %d", got)
+	}
+
+	// 2. Inside an active P2P session: `/persona` lists only trusted P2P peers,
+	// `/persona sibyl` switches between P2P peers, and `/persona meari` fails closed
+	// rather than silently switching to Honcho.
+	input := strings.Join([]string{
+		"FIRST_MIRAI",
+		"/persona",
+		"/persona sibyl",
+		"SECOND_SIBYL",
+		"/persona meari",
+	}, "\n") + "\n"
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(ctx, []string{"mirai"}, strings.NewReader(input), &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 after /persona meari fail-closed, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"P2P_MIRAI:FIRST_MIRAI",
+		"mirai",
+		"(current)",
+		"sibyl",
+		"⚠ RELAYED via Tailscale DERP (tok#7) — direct UDP P2P infeasible",
+		"P2P_SIBYL:SECOND_SIBYL",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in P2P persona switch output, got:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(stderr.String(), "geminus p2p trust meari") {
+		t.Fatalf("expected fail-closed trust guidance on /persona meari, got stderr=%q", stderr.String())
+	}
+	if got := w.honchoRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 Honcho requests across /persona switches, got %d", got)
+	}
+	if got := w.otaRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 background OTA requests across P2P sessions, got %d", got)
+	}
+
+	// 3. When no trusted P2P peers exist in <home>/p2p/peers/, bare `geminus` and
+	// `geminus persona` both fail closed (exit 1) with actionable guidance and 0 Honcho calls.
+	_ = os.Remove(filepath.Join(w.home, "p2p", "peers", "mirai.pub.json"))
+	_ = os.Remove(filepath.Join(w.home, "p2p", "peers", "sibyl.pub.json"))
+
+	for _, argv := range [][]string{nil, {"persona"}} {
+		stdout.Reset()
+		stderr.Reset()
+		code = Run(ctx, argv, strings.NewReader(""), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("argv=%v expected fail-closed exit 1 when no peers trusted, got %d", argv, code)
+		}
+		for _, want := range []string{"fail-closed", "geminus p2p init", "geminus p2p trust <PEER> <pub.json>"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("argv=%v expected %q in stderr, got:\n%s", argv, want, stderr.String())
+			}
+		}
+	}
+	if got := w.honchoRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 Honcho requests with empty P2P peer directory, got %d", got)
+	}
+}
+
+func TestPersonaExplicitLegacyHonchoOptInRemainsFunctional(t *testing.T) {
+	w := setupRouterZeroHonchoWorld(t)
+	defer w.stopAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 0. Without --legacy-honcho, `geminus persona` must make 0 Honcho requests.
+	var stdout, stderr bytes.Buffer
+	if code := Run(ctx, []string{"persona"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("default geminus persona exit %d stderr=%q", code, stderr.String())
+	}
+	if got := w.honchoRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 Honcho requests without --legacy-honcho, got %d", got)
+	}
+
+	// 1. Both `geminus persona --legacy-honcho` and `geminus --legacy-honcho persona`
+	// explicitly query the Honcho workspace and list Honcho peers.
+	for _, listArgs := range [][]string{
+		{"persona", "--legacy-honcho"},
+		{"--legacy-honcho", "persona"},
+	} {
+		before := w.honchoRequests.Load()
+		stdout.Reset()
+		stderr.Reset()
+		code := Run(ctx, listArgs, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("args=%v exit %d stderr=%q stdout=%q", listArgs, code, stderr.String(), stdout.String())
+		}
+		for _, want := range []string{"meari", "sibyl"} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Fatalf("args=%v expected %q in --legacy-honcho persona output, got:\n%s", listArgs, want, stdout.String())
+			}
+		}
+		if w.honchoRequests.Load() <= before {
+			t.Fatalf("args=%v expected >0 Honcho requests when --legacy-honcho is explicitly passed", listArgs)
+		}
+	}
+
+	// 2. `geminus --legacy-honcho --no-ota meari` and `--transport=legacy-honcho` explicitly run Honcho sessions.
+	for _, args := range [][]string{
+		{"--legacy-honcho", "--no-ota", "meari"},
+		{"--transport=legacy-honcho", "--no-ota", "meari"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		code := Run(ctx, args, strings.NewReader("LEGACY_TURN\n/quit\n"), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("args=%v exit %d stderr=%q stdout=%q", args, code, stderr.String(), stdout.String())
+		}
+		if !strings.Contains(stdout.String(), "HONCHO_MEARI:LEGACY_TURN") {
+			t.Fatalf("args=%v expected HONCHO_MEARI:LEGACY_TURN, got:\n%s", args, stdout.String())
 		}
 	}
 }

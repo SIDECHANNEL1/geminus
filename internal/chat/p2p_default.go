@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -20,12 +21,16 @@ const legacyHonchoDeprecationNotice = "⚠ [DEPRECATED] legacy Honcho transport 
 
 // defaultP2POTA implements p2pOTA for default P2P sessions (Tier 1) while
 // keeping p2p_session.go free of internal/updates and net/http imports.
+// Background startup and ticker polling are disabled by default unless
+// explicitly enabled via cfg.P2P.AutoUpdateCheck; manual /update remains
+// available on demand when --no-ota is not set.
 type defaultP2POTA struct {
-	client *updates.Client
-	exe    string
+	client    *updates.Client
+	exe       string
+	autoCheck bool
 }
 
-func newDefaultP2POTA() p2pOTA {
+func newDefaultP2POTA(autoCheck bool) p2pOTA {
 	client, err := newStandaloneUpdateClient(os.Getenv)
 	if err != nil {
 		return nil
@@ -34,7 +39,11 @@ func newDefaultP2POTA() p2pOTA {
 	if exe != "" {
 		updates.Sweep(exe)
 	}
-	return &defaultP2POTA{client: client, exe: exe}
+	return &defaultP2POTA{client: client, exe: exe, autoCheck: autoCheck}
+}
+
+func (o *defaultP2POTA) AutoCheckEnabled() bool {
+	return o != nil && o.autoCheck
 }
 
 func (o *defaultP2POTA) app(ctx context.Context) *App {
@@ -46,6 +55,9 @@ func (o *defaultP2POTA) app(ctx context.Context) *App {
 }
 
 func (o *defaultP2POTA) Summary() string {
+	if !o.autoCheck {
+		return "on-demand"
+	}
 	a := o.app(context.Background())
 	pin := a.pinnedVersion()
 	if pin == "" {
@@ -59,6 +71,9 @@ func (o *defaultP2POTA) Summary() string {
 }
 
 func (o *defaultP2POTA) CheckNewer(ctx context.Context) (string, bool) {
+	if !o.autoCheck {
+		return "", false
+	}
 	a := o.app(ctx)
 	if a.pinnedVersion() != "" {
 		return "", false
@@ -128,10 +143,61 @@ func (o *defaultP2POTA) RunCommand(ctx context.Context, arg string) (string, boo
 	}
 }
 
-// runDefaultP2PSession executes a single default-P2P session for targetName
-// (which must have a local P2P route). When the user switches peers via
-// /persona, nextPeer is returned non-empty so the caller's unified router can
-// connect to the new peer over P2P or fall back cleanly to legacy Honcho.
+func validateDefaultP2PKeyPaths(peer profile.LocalP2PPeer, targetName, home string) error {
+	checkFile := func(p string) bool {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return false
+		}
+		info, err := os.Stat(p)
+		return err == nil && !info.IsDir()
+	}
+
+	if !checkFile(peer.PeerPub) {
+		expected := peer.PeerPub
+		if strings.TrimSpace(expected) == "" {
+			if strings.TrimSpace(home) != "" {
+				expected = filepath.Join(home, "p2p", "peers", sanitize(targetName)+".pub.json")
+			} else {
+				expected = filepath.Join("<HERMES_HOME>", "p2p", "peers", sanitize(targetName)+".pub.json")
+			}
+		}
+		return fmt.Errorf("fail-closed: missing trusted public key for peer %q (%s); run 'geminus p2p trust %s <pub.json>'", sanitize(targetName), expected, sanitize(targetName))
+	}
+
+	var missingLocal []string
+	if !checkFile(peer.Identity) {
+		expected := peer.Identity
+		if strings.TrimSpace(expected) == "" {
+			if strings.TrimSpace(home) != "" {
+				expected = filepath.Join(home, "p2p", "identity.key")
+			} else {
+				expected = filepath.Join("<HERMES_HOME>", "p2p", "identity.key")
+			}
+		}
+		missingLocal = append(missingLocal, fmt.Sprintf("identity key (%s)", expected))
+	}
+	if !checkFile(peer.OwnerKey) {
+		expected := peer.OwnerKey
+		if strings.TrimSpace(expected) == "" {
+			if strings.TrimSpace(home) != "" {
+				expected = filepath.Join(home, profile.HumanKeyFile)
+			} else {
+				expected = filepath.Join("<HERMES_HOME>", profile.HumanKeyFile)
+			}
+		}
+		missingLocal = append(missingLocal, fmt.Sprintf("owner signing key (%s)", expected))
+	}
+	if len(missingLocal) > 0 {
+		return fmt.Errorf("fail-closed: missing local %s; run 'geminus p2p init' first", strings.Join(missingLocal, " and "))
+	}
+	return nil
+}
+
+// runDefaultP2PSession executes a single Tailscale-default P2P session for
+// targetName (failing closed if peer keys or local keys are missing). When the
+// user switches peers via /persona, nextPeer is returned non-empty so the
+// caller's fail-closed router can connect to the new trusted P2P peer.
 func runDefaultP2PSession(
 	ctx context.Context,
 	req request,
@@ -146,6 +212,11 @@ func runDefaultP2PSession(
 ) (code int, nextPeer string) {
 	peer, ok := cfg.ResolveP2PPeerIn(targetName, home)
 	if !ok {
+		fmt.Fprintln(errw, formatUntrustedPeerGuidance(targetName, home))
+		return 1, ""
+	}
+	if kerr := validateDefaultP2PKeyPaths(peer, targetName, home); kerr != nil {
+		fmt.Fprintf(errw, "geminus: p2p: %v\n", kerr)
 		return 1, ""
 	}
 	knownPeers := cfg.ListP2PPeers(home)
@@ -184,7 +255,12 @@ func runDefaultP2PSession(
 		fmt.Fprintf(errw, "geminus: p2p: %v\n", terr)
 		return 1, ""
 	}
-	isTier2 := peer.Tier == 2 || peer.TorSOCKS5 != "" || peer.Onion != "" || (activeSpec != nil && (activeSpec.Tier == 2 || activeSpec.NormalizedDriver() == "tor"))
+	var legacyNotice string
+	if strings.TrimSpace(req.transport) == "" && activeTransport == "tailscale" && peer.IgnoredLegacyTransport && peer.LegacyTransportNotice != "" {
+		legacyNotice = peer.LegacyTransportNotice
+	}
+
+	isTier2 := peer.IsTier2() || (activeSpec != nil && (activeSpec.Tier == 2 || activeSpec.NormalizedDriver() == "tor"))
 	var listPeersFn func(context.Context) []peerEntry
 	if !isTier2 {
 		listPeersFn = func(lctx context.Context) []peerEntry {
@@ -192,7 +268,7 @@ func runDefaultP2PSession(
 			if lerr != nil {
 				curCfg = cfg
 			}
-			peers, _, _ := discoverUnifiedPeers(lctx, curCfg, home, true)
+			peers, _, _ := discoverUnifiedPeers(lctx, curCfg, home, false)
 			return peers
 		}
 	}
@@ -226,6 +302,7 @@ func runDefaultP2PSession(
 		knownPeers:      knownPeers,
 		listPeers:       listPeersFn,
 		allowLegacyHint: !isTier2,
+		legacyNotice:    legacyNotice,
 		saveUI:          saveUI,
 		timeout:         p2pDefaultTimeout,
 		turnTimeout:     p2pDefaultTurnTimeout,
@@ -247,17 +324,66 @@ func runDefaultP2PSession(
 		p2pCfg.cwd = "."
 	}
 
-	// Default P2P Tier 1 keeps OTA enabled unless --no-ota is passed;
-	// Tier 2 (Tor) strictly disables OTA to preserve P-CERT Tier 2 isolation.
+	// Default P2P Tier 1 keeps on-demand /update enabled unless --no-ota is
+	// passed, while background startup/ticker polling stays disabled unless
+	// explicitly opted in via cfg.P2P.AutoUpdateCheck. Tier 2 (Tor) strictly
+	// disables OTA completely to preserve P-CERT Tier 2 isolation.
 	var ota p2pOTA
 	if !req.noOTA && !isTier2 {
-		ota = newDefaultP2POTA()
+		ota = newDefaultP2POTA(cfg.P2PAutoUpdateCheckEnabled())
 	}
 	return runP2PWithConfig(ctx, p2pCfg, ota, in, out, errw)
 }
 
+func formatVerifyPeerPathTruth(ctx context.Context, ins p2p.TailscaleInspector, peer profile.LocalP2PPeer) string {
+	if peer.IsTier2() {
+		return "Tier 2 Tor (.onion; anonymous circuit, NOT direct P2P)"
+	}
+	if ins == nil {
+		return "UNVERIFIED (Tailscale LocalAPI unavailable)"
+	}
+	vctx, cancel := context.WithTimeout(ctx, tailscaleDiscoveryTimeout)
+	defer cancel()
+
+	info, err := ins.ResolvePeer(vctx, peer.Name, peer.TailscaleNode)
+	if err != nil {
+		switch {
+		case errors.Is(err, p2p.ErrTailscaleNeedsLogin), errors.Is(err, p2p.ErrTailscaleNotLoggedIn):
+			return "UNVERIFIED (Tailscale not logged in; run 'tailscale up')"
+		case errors.Is(err, p2p.ErrTailscaleKeyExpired):
+			return "UNVERIFIED (Tailscale node key expired)"
+		case errors.Is(err, p2p.ErrTailscalePeerOffline):
+			return "UNVERIFIED (Tailscale peer offline)"
+		case errors.Is(err, p2p.ErrTailscalePeerNotFound):
+			return "UNVERIFIED (peer not found in local tailnet)"
+		default:
+			return "UNVERIFIED (Tailscale LocalAPI unavailable; direct P2P not claimed)"
+		}
+	}
+
+	rep, ierr := ins.InspectPeerPath(vctx, info.IP)
+	if ierr != nil {
+		return "UNVERIFIED (Tailscale path inspection failed; direct P2P not claimed)"
+	}
+	switch rep.Kind {
+	case p2p.PathDirect:
+		if rtt := formatTailscaleDiscoveryRTT(rep.Latency); rtt != "" {
+			return fmt.Sprintf("DIRECT P2P (%s, %s) -> %s:%d", rep.Endpoint, rtt, info.IP, profile.DefaultTailscalePort)
+		}
+		return fmt.Sprintf("DIRECT P2P (%s) -> %s:%d", rep.Endpoint, info.IP, profile.DefaultTailscalePort)
+	case p2p.PathDERP:
+		if rtt := formatTailscaleDiscoveryRTT(rep.Latency); rtt != "" {
+			return fmt.Sprintf("⚠ RELAYED via Tailscale DERP (%s) — direct UDP P2P infeasible (rtt=%s)", rep.DERPLabel(), rtt)
+		}
+		return fmt.Sprintf("⚠ RELAYED via Tailscale DERP (%s) — direct UDP P2P infeasible", rep.DERPLabel())
+	default:
+		return "UNVERIFIED (Tailscale LocalAPI reported no verified direct UDP endpoint)"
+	}
+}
+
 // runVerifyCommand runs `geminus verify`: proves the compiled P2P stack out of
-// the box and prints local P2P route & OTA channel/pin readiness.
+// the box and prints local Tailscale P2P readiness, live peer path truth where
+// reachable, and OTA channel/pin configuration.
 func runVerifyCommand(ctx context.Context, out, errw io.Writer) int {
 	if err := p2p.RunSelfVerify(ctx, out); err != nil {
 		fmt.Fprintf(errw, "geminus: verify: %v\n", sanitize(err.Error()))
@@ -276,13 +402,26 @@ func runVerifyCommand(ctx context.Context, out, errw io.Writer) int {
 		}
 	}
 	pin := emptyAsNone(cfg.PinnedVersion)
-	fmt.Fprintf(out, "Default transport: P2P (legacy Honcho deprecated; EOL in v1.0.0)\n")
+	bgOTA := "disabled (on-demand only)"
+	if cfg.P2PAutoUpdateCheckEnabled() {
+		bgOTA = "enabled"
+	}
+	fmt.Fprintf(out, "Default transport: P2P · Tailscale P2P (mode=%s, port=%d, fail-closed; zero silent Honcho/relay fallback)\n",
+		cfg.EffectiveTailscaleMode(), profile.DefaultTailscalePort)
 	fmt.Fprintf(out, "Runtime:           %s (%s/%s)\n", version.Version, runtime.GOOS, runtime.GOARCH)
-	fmt.Fprintf(out, "OTA config:        channel=%s pin=%s\n", ch, pin)
+	fmt.Fprintf(out, "OTA config:        channel=%s pin=%s background_ota=%s\n", ch, pin, bgOTA)
 	if len(peers) == 0 {
-		fmt.Fprintf(out, "Configured P2P peers: (none; add peers in %s/geminus.json or %s/p2p/routes/<peer>.json)\n", home, home)
-	} else {
-		fmt.Fprintf(out, "Configured P2P peers (%d): %s\n", len(peers), strings.Join(peers, ", "))
+		fmt.Fprintf(out, "Configured P2P peers: (none; run 'geminus p2p init' and 'geminus p2p trust <PEER> <pub.json>')\n")
+		return 0
+	}
+	fmt.Fprintf(out, "Configured P2P peers (%d): %s\n", len(peers), strings.Join(peers, ", "))
+	ins := p2p.SystemTailscaleInspector()
+	for _, name := range peers {
+		peer, ok := cfg.ResolveP2PPeerIn(name, home)
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(out, "  - %-14s %s\n", name+":", formatVerifyPeerPathTruth(ctx, ins, peer))
 	}
 	return 0
 }

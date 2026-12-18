@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -17,6 +19,13 @@ func routeToTransportSpec(name string, r profile.TransportRouteConfig) p2p.Trans
 	driver := strings.ToLower(strings.TrimSpace(r.Driver))
 	if driver == "" {
 		driver = strings.ToLower(strings.TrimSpace(name))
+	}
+	var extra map[string]string
+	if len(r.Extra) > 0 {
+		extra = make(map[string]string, len(r.Extra))
+		for k, v := range r.Extra {
+			extra[k] = v
+		}
 	}
 	return p2p.TransportSpec{
 		Driver:     driver,
@@ -34,23 +43,117 @@ func routeToTransportSpec(name string, r profile.TransportRouteConfig) p2p.Trans
 		StateDir:   r.StateDir,
 		AuthKeyEnv: r.AuthKeyEnv,
 		ControlURL: r.ControlURL,
-		Extra:      r.Extra,
+		Extra:      extra,
 	}
+}
+
+func applyPeerTailscaleOverrides(peer profile.LocalP2PPeer, spec *p2p.TransportSpec) {
+	if spec == nil || spec.NormalizedDriver() != "tailscale" {
+		return
+	}
+	if node := strings.TrimSpace(peer.TailscaleNode); node != "" {
+		if spec.Extra == nil {
+			spec.Extra = map[string]string{}
+		}
+		if strings.TrimSpace(spec.Extra["tailscale_node"]) == "" {
+			spec.Extra["tailscale_node"] = node
+		}
+	}
+	if peer.RequireDirect != nil && *peer.RequireDirect {
+		if spec.Extra == nil {
+			spec.Extra = map[string]string{}
+		}
+		if strings.TrimSpace(spec.Extra["require_direct"]) == "" {
+			spec.Extra["require_direct"] = "true"
+		}
+	}
+}
+
+func isExplicitLoopbackOnlyUDPPeer(peer profile.LocalP2PPeer) (p2p.TransportSpec, bool) {
+	if peer.IsTier2() {
+		return p2p.TransportSpec{}, false
+	}
+	udpAddr := strings.TrimSpace(peer.UDP)
+	if udpAddr == "" {
+		return p2p.TransportSpec{}, false
+	}
+	if strings.TrimSpace(peer.Relay) != "" ||
+		strings.TrimSpace(peer.Hop1) != "" ||
+		strings.TrimSpace(peer.Hop2) != "" ||
+		len(peer.Transports) > 0 ||
+		strings.TrimSpace(peer.TailscaleNode) != "" ||
+		strings.TrimSpace(peer.TailscaleMode) != "" {
+		return p2p.TransportSpec{}, false
+	}
+	def := strings.ToLower(strings.TrimSpace(peer.DefaultTransport))
+	if def != "" && def != "udp" {
+		return p2p.TransportSpec{}, false
+	}
+	host, port, err := net.SplitHostPort(udpAddr)
+	if err != nil || strings.TrimSpace(port) == "" {
+		return p2p.TransportSpec{}, false
+	}
+	ip, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil || !ip.Unmap().WithZone("").IsLoopback() {
+		return p2p.TransportSpec{}, false
+	}
+	tier := peer.Tier
+	if tier <= 0 {
+		tier = 1
+	}
+	return p2p.TransportSpec{
+		Driver: "udp",
+		Tier:   tier,
+		Addr:   udpAddr,
+	}, true
 }
 
 func resolvePeerTransports(peer profile.LocalP2PPeer, requested string) (activeName string, activeSpec *p2p.TransportSpec, all map[string]p2p.TransportSpec, err error) {
 	all = make(map[string]p2p.TransportSpec)
 	for _, name := range peer.ListTransports() {
 		if canon, route, ok := peer.ResolveTransport(name); ok {
-			all[canon] = routeToTransportSpec(canon, route)
+			spec := routeToTransportSpec(canon, route)
+			applyPeerTailscaleOverrides(peer, &spec)
+			all[canon] = spec
 		}
 	}
+
+	defRes, hasDef := peer.ResolveDefaultTransport()
+	if hasDef {
+		defSpec := routeToTransportSpec(defRes.Name, defRes.Route)
+		applyPeerTailscaleOverrides(peer, &defSpec)
+		if _, exists := all[defRes.Name]; !exists || defRes.IgnoredLegacyTransport {
+			all[defRes.Name] = defSpec
+		}
+	}
+
 	target := strings.ToLower(strings.TrimSpace(requested))
 	if target == "" {
-		target = peer.DefaultTransportName()
+		if loopUDP, ok := isExplicitLoopbackOnlyUDPPeer(peer); ok {
+			all["udp"] = loopUDP
+			cp := loopUDP
+			return "udp", &cp, all, nil
+		}
+		if !hasDef {
+			if peer.IsTier2() {
+				return "", nil, all, errors.New("fail-closed: Tier 2 peer has no Tor transport configured (set onion and tor_socks5)")
+			}
+			return "", nil, all, errors.New("fail-closed: could not synthesize default Tailscale transport for peer")
+		}
+		defSpec := routeToTransportSpec(defRes.Name, defRes.Route)
+		applyPeerTailscaleOverrides(peer, &defSpec)
+		all[defRes.Name] = defSpec
+		cp := defSpec
+		return defRes.Name, &cp, all, nil
 	}
-	if target == "" {
-		return "", nil, all, nil
+
+	// Explicit --transport <name> request: honor the exact named route configured on peer.
+	if canon, route, ok := peer.ResolveTransport(target); ok {
+		spec := routeToTransportSpec(canon, route)
+		applyPeerTailscaleOverrides(peer, &spec)
+		all[canon] = spec
+		cp := spec
+		return canon, &cp, all, nil
 	}
 	spec, ok := all[target]
 	if !ok {
@@ -89,10 +192,7 @@ func transportSpecSummary(spec p2p.TransportSpec) string {
 	case "nostr":
 		return fmt.Sprintf("nostr (%d relay(s))", len(spec.Relays))
 	case "tailscale":
-		mode := spec.Mode
-		if mode == "" {
-			mode = "tsnet"
-		}
+		mode := p2p.ResolveTailscaleMode(spec)
 		return fmt.Sprintf("tailscale/%s (%s)", mode, spec.Addr)
 	case "relay":
 		return "relay (" + spec.URL + ")"

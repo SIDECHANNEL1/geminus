@@ -29,28 +29,29 @@ import (
 	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
-const usage = `geminus talks to agents on your other computers — Post-Quantum P2P by default.
-Legacy Honcho transport is deprecated (backward-compatible until EOL in v1.0.0).
+const usage = `geminus talks to agents on your other computers — Post-Quantum Tailscale P2P by default.
+Silent fallback to Honcho or legacy Sibyl relays is disabled (fail-closed).
 
 Usage:
-  geminus                     pick a peer (or talk to your default peer; P2P when configured)
-  geminus NAME [HARNESS]      talk to NAME (P2P if configured; legacy Honcho fallback with warning)
+  geminus                     pick a trusted P2P peer (or connect to your default/sole peer)
+  geminus NAME [HARNESS]      talk to NAME over Tailscale P2P (fail-closed; no silent fallback)
   geminus verify              run out-of-the-box P2P cryptographic & wire-privacy verification
   geminus channel [CMD]       show/switch OTA channel (latest|beta), pin/unpin version, or list versions
   geminus update [FLAGS]      install OTA update (--channel latest|beta, --pin VER, --unpin, --versions, --status)
-  geminus persona             list personas and exit
-  geminus persona NAME        talk to NAME (P2P if configured; legacy Honcho fallback)
-  geminus p2p <SUBCMD>        standalone P2P CLI (keygen|owner-keygen|relay|node|dial|verify)
+  geminus persona             list trusted P2P peers (with Tailscale reachability) and exit
+  geminus persona NAME        talk to NAME over Tailscale P2P (fail-closed)
+  geminus p2p <SUBCMD>        standalone P2P CLI (init|trust|migrate-config|tsnet-login|keygen|owner-keygen|relay|node|dial|verify)
   geminus keygen              generate an Ed25519 human signing key on this computer
   geminus version | help
 
 Options:
   --harness ID                use this agent program instead of the default
   --cwd DIR                   directory on that computer for a new conversation
-  --legacy-honcho             [DEPRECATED] force legacy Honcho transport (EOL in v1.0.0)
-  --no-ota                    disable in-session OTA checks for this run
-  --continue, -c              reopen the latest legacy Honcho conversation
-  --resume ID                 reopen a legacy Honcho conversation by ID
+  --transport NAME            explicitly select a named P2P transport (or legacy-honcho)
+  --legacy-honcho             [DEPRECATED] opt into legacy Honcho transport (EOL in v1.0.0)
+  --no-ota                    disable on-demand /update in this session (background OTA is off by default)
+  --continue, -c              reopen the latest legacy Honcho conversation (requires --legacy-honcho)
+  --resume ID                 reopen a legacy Honcho conversation by ID (requires --legacy-honcho)
   --clawd, --no-clawd         enable or disable Clawd mode (Claude Code look)
   --notify MODE               terminal notifications (auto, ghostty, orca, osc9, osc99, bell, all, off)
   --no-notify                 disable terminal notifications
@@ -265,8 +266,8 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errw io.Writer) 
 		code, _ := runHonchoSession(ctx, req, false, in, nil, out, errw)
 		return code
 	}
-	if req.list && !req.legacyHoncho {
-		return runUnifiedPersonaList(ctx, out, errw)
+	if req.list {
+		return runPersonaListCommand(ctx, req, out, errw)
 	}
 	return runUnifiedSession(ctx, req, in, out, errw)
 }

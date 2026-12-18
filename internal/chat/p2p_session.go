@@ -56,6 +56,7 @@ type p2pConfig struct {
 	knownPeers      []string
 	listPeers       func(context.Context) []peerEntry
 	allowLegacyHint bool
+	legacyNotice    string
 	saveUI          func(postHuman, clawd *bool) error
 	timeout         time.Duration
 	turnTimeout     time.Duration
@@ -235,6 +236,9 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 	bearer, err := dialP2PBearer(hsCtx, cfg, localID, peerPub)
 	if err != nil {
 		hsCancel()
+		if cfg.legacyNotice != "" {
+			fmt.Fprintln(errw, cfg.legacyNotice)
+		}
 		if cfg.allowLegacyHint && cfg.peerName != "" {
 			fmt.Fprintf(errw, "geminus: p2p: dial bearer: %v (fail-closed; retry or run: geminus --legacy-honcho %s)\n", err, sanitize(cfg.peerName))
 		} else {
@@ -247,6 +251,9 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 	hsCancel()
 	if err != nil {
 		_ = bearer.Close()
+		if cfg.legacyNotice != "" {
+			fmt.Fprintln(errw, cfg.legacyNotice)
+		}
 		hint := ""
 		if cfg.allowLegacyHint && cfg.peerName != "" {
 			hint = fmt.Sprintf(" (fail-closed; retry or run: geminus --legacy-honcho %s)", sanitize(cfg.peerName))
@@ -261,8 +268,15 @@ func runP2PWithConfig(ctx context.Context, cfg p2pConfig, ota p2pOTA, in io.Read
 
 	conn := newP2PConnector(runCtx, cfg, localID, peerPub, tier, store, ep)
 	defer conn.Close()
+	if fatal := conn.FatalError(); fatal != nil {
+		if cfg.legacyNotice != "" {
+			fmt.Fprintln(errw, cfg.legacyNotice)
+		}
+		fmt.Fprintf(errw, "geminus: p2p: %v\n", fatal)
+		return 1, ""
+	}
 
-	if code, nextPeer, usedLive := runP2PLive(runCtx, conn, ownerPriv, cfg, tier, store, ota, in, out, errw); usedLive {
+	if code, nextPeer, usedLive := runP2PRich(runCtx, conn, ownerPriv, cfg, tier, store, ota, in, out, errw); usedLive {
 		return code, nextPeer
 	}
 	return runP2PLoop(runCtx, conn, ownerPriv, cfg, tier, store, ota, in, out, errw)
@@ -286,16 +300,46 @@ func runP2PLoop(
 	sessionID := "p2p-" + randomP2PHex(8)
 	turns := 0
 	ownerPub := ownerPriv.Public().(ed25519.PublicKey)
-	proof := ep.SecurityProof(ownerPub)
 
+	if cfg.legacyNotice != "" {
+		fmt.Fprintln(out, cfg.legacyNotice)
+	}
 	fmt.Fprintf(out, "geminus p2p connected (%s · %s · peer %s · session %s)\n", tierLabel, ep.Bearer.Kind(), peerShort, sessionID)
-	fmt.Fprintln(out, proof.FormatBanner())
+	fmt.Fprintln(out, formatP2PConnectBanner(ep, ownerPub))
+
+	pathEvents := make(chan p2pPathEvent, 16)
+	conn.SetPathObserver(func(ev p2pPathEvent) {
+		select {
+		case pathEvents <- ev:
+		default:
+		}
+	})
+	defer conn.SetPathObserver(nil)
+
+	emitPathEvent := func(ev p2pPathEvent) error {
+		if ev.Notice != "" {
+			fmt.Fprintln(out, ev.Notice)
+		}
+		return ev.FatalErr
+	}
+	drainPathEvents := func() error {
+		for {
+			select {
+			case ev := <-pathEvents:
+				if err := emitPathEvent(ev); err != nil {
+					return err
+				}
+			default:
+				return conn.FatalError()
+			}
+		}
+	}
 
 	var otaTicker *time.Ticker
 	var otaTick <-chan time.Time
 	disableP2POTA(tier, &ota, &otaTicker, &otaTick)
 	lastNotified := ""
-	if ota != nil {
+	if otaAutoCheckEnabled(ota) {
 		if newer, auto := ota.CheckNewer(ctx); newer != "" {
 			lastNotified = newer
 			if auto {
@@ -328,12 +372,22 @@ func runP2PLoop(
 		var ok bool
 		select {
 		case <-ctx.Done():
+			_ = drainPathEvents()
 			if interactive {
 				fmt.Fprintln(out)
 			}
 			return 0, ""
+		case pev := <-pathEvents:
+			if interactive {
+				fmt.Fprintln(out)
+			}
+			if fatal := emitPathEvent(pev); fatal != nil {
+				fmt.Fprintf(errw, "geminus: p2p: %v\n", fatal)
+				return 1, ""
+			}
+			continue
 		case <-otaTick:
-			if ota != nil {
+			if otaAutoCheckEnabled(ota) {
 				if newer, auto := ota.CheckNewer(ctx); newer != "" && newer != lastNotified {
 					lastNotified = newer
 					if auto {
@@ -348,6 +402,10 @@ func runP2PLoop(
 			continue
 		case rawLine, ok = <-lines:
 			if !ok {
+				if fatal := drainPathEvents(); fatal != nil {
+					fmt.Fprintf(errw, "geminus: p2p: %v\n", fatal)
+					return 1, ""
+				}
 				return 0, ""
 			}
 		}
@@ -358,6 +416,10 @@ func runP2PLoop(
 		}
 		switch {
 		case line == "/quit" || line == "/exit":
+			if fatal := drainPathEvents(); fatal != nil {
+				fmt.Fprintf(errw, "geminus: p2p: %v\n", fatal)
+				return 1, ""
+			}
 			fmt.Fprintln(out, "p2p session closed")
 			return 0, ""
 		case line == "/persona" || line == "/personas" || strings.HasPrefix(line, "/persona ") || strings.HasPrefix(line, "/personas "):
@@ -368,35 +430,38 @@ func runP2PLoop(
 				continue
 			}
 		case line == "/proof":
-			if cur := conn.Endpoint(); cur != nil {
-				fmt.Fprintln(out, cur.SecurityProof(ownerPub).FormatDetailed())
+			if detailed := formatP2PProofOutput(ctx, conn, ownerPub); detailed != "" {
+				if fatal := drainPathEvents(); fatal != nil {
+					fmt.Fprintf(errw, "geminus: p2p: %v\n", fatal)
+					return 1, ""
+				}
+				fmt.Fprintln(out, detailed)
 			}
 			continue
 		case line == "/reconnect":
 			fmt.Fprintln(out, "◆ reconnecting P2P session…")
-			if _, rerr := conn.Reconnect(ctx); rerr != nil {
+			newEP, rerr := conn.Reconnect(ctx)
+			fatal := drainPathEvents()
+			if rerr != nil {
 				fmt.Fprintf(errw, "geminus: p2p: reconnect failed: %v\n", rerr)
+				if fatal != nil || (errors.Is(rerr, p2pwire.ErrFailClosed) && conn.IsClosed()) {
+					return 1, ""
+				}
 			} else {
 				fmt.Fprintln(out, "◆ P2P reconnected (fresh Noise_IK session)")
+				if isTailscaleEndpoint(newEP) {
+					sp := newEP.SecurityProofWithPath(ownerPub)
+					fmt.Fprintln(out, formatP2PPathHeadline(sp.Path))
+				}
 			}
 			continue
 		case line == "/status":
-			storeState := "off"
-			if store != nil {
-				storeState = "encrypted (" + cfg.storeDir + ")"
+			statusLine := formatP2PStatusLine(ctx, conn, cfg, tierLabel, peerShort, sessionID, store, ota, turnTimeout, turns)
+			if fatal := drainPathEvents(); fatal != nil {
+				fmt.Fprintf(errw, "geminus: p2p: %v\n", fatal)
+				return 1, ""
 			}
-			otaState := "disabled"
-			if ota != nil {
-				otaState = ota.Summary()
-			}
-			bearerKind := "closed"
-			if cur := conn.Endpoint(); cur != nil && cur.Bearer != nil {
-				bearerKind = cur.Bearer.Kind()
-			}
-			fmt.Fprintf(out,
-				"p2p status: mode=%s transport=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d reconnects=%d cover=%t store=%s honcho=disabled ota=%s\n",
-				tierLabel, p2pTransportName(cfg), bearerKind, peerShort, sessionID, cfg.runtime, formatP2PTuningSummary(cfg), cfg.cwd, turnTimeout, turns, conn.ReconnectCount(), cfg.cover, storeState, otaState,
-			)
+			fmt.Fprintln(out, statusLine)
 			continue
 		case line == "/update" || strings.HasPrefix(line, "/update "):
 			if ota == nil {
@@ -427,13 +492,18 @@ func runP2PLoop(
 			newEP, serr := switchP2PSessionTransport(ctx, conn, &cfg, arg, &ota, &otaTicker, &otaTick, nil)
 			if serr != nil {
 				fmt.Fprintf(errw, "geminus: p2p: transport switch failed: %v\n", serr)
+				if fatal := drainPathEvents(); fatal != nil {
+					fmt.Fprintf(errw, "geminus: p2p: %v\n", fatal)
+					return 1, ""
+				}
 				continue
 			}
 			ep = newEP
 			tier = conn.Tier()
 			tierLabel = p2pTierLabel(tier)
+			_ = drainPathEvents()
 			fmt.Fprintf(out, "p2p transport switched: %s (%s · %s · session %s preserved)\n", cfg.transportName, tierLabel, ep.Bearer.Kind(), sessionID)
-			fmt.Fprintln(out, ep.SecurityProof(ownerPub).FormatBanner())
+			fmt.Fprintln(out, formatP2PConnectBanner(ep, ownerPub))
 			continue
 		case line == "/new" || strings.HasPrefix(line, "/new "):
 			arg := strings.TrimSpace(strings.TrimPrefix(line, "/new"))
@@ -472,8 +542,10 @@ func runP2PLoop(
 			return decision, nil
 		}, func(status string) {
 			fmt.Fprintln(out, "◆ "+status)
+			_ = drainPathEvents()
 		})
 		turnCancel()
+		fatalAfterTurn := drainPathEvents()
 		if err != nil {
 			if streamed.Len() > 0 && !strings.HasSuffix(streamed.String(), "\n") {
 				fmt.Fprintln(out)
@@ -483,10 +555,14 @@ func runP2PLoop(
 			} else {
 				fmt.Fprintf(errw, "geminus: p2p: %v\n", err)
 			}
-			if ctx.Err() != nil || (errors.Is(err, p2pwire.ErrFailClosed) && conn.IsClosed()) {
+			if fatalAfterTurn != nil || ctx.Err() != nil || (errors.Is(err, p2pwire.ErrFailClosed) && conn.IsClosed()) {
 				return 1, ""
 			}
 			continue
+		}
+		if fatalAfterTurn != nil {
+			fmt.Fprintf(errw, "geminus: p2p: %v\n", fatalAfterTurn)
+			return 1, ""
 		}
 
 		if streamed.Len() == 0 {

@@ -1,10 +1,89 @@
 # geminus protocol
 
-How geminus (the client) and the bridge (a part of geminish that runs on each computer) talk. Everything goes through Honcho. Neither side listens on a port, and geminus keeps no state of its own.
+How `geminus` (the client) and remote agent nodes talk.
 
-One exchange is not with the bridge and not through Honcho: geminus fetching a newer release of itself. It is at the end, under [Releases](#releases).
+- **Default P2P protocol (Tailscale Layer 1 + PQ Layer 2 + Ed25519 Layer 3)**: `geminus PEER` connects over OS-managed Tailscale (`mode=system`, TCP port `8653`) carrying length-prefixed Layer 2 Hybrid PQ `Noise_IK(X25519 + ML-KEM-768)` + Double Ratchet frames and Layer 3 target-bound Ed25519 envelopes directly to `geminised node` and `plugin/geminish/cli.py p2p-exec`. Zero Honcho, Sibyl relay, Mozilla Push, or external DNS requests are made. See [Default P2P Protocol](#default-p2p-protocol-tailscale-layer-1--pq-layer-2--ed25519-layer-3) and [docs/p2p-privacy-spec.md](p2p-privacy-spec.md).
+- **On-demand releases**: `geminus update` / `/update` fetches signed builds from `geminus-latest-channel` only when invoked (background OTA polling is off by default in P2P sessions). See [Releases](#releases).
+- **Deprecated central Honcho protocol (`--legacy-honcho`)**: used only when explicitly opted into (scheduled EOL in `v1.0.0`). See [Legacy Honcho Protocol (`--legacy-honcho`, deprecated)](#legacy-honcho-protocol---legacy-honcho-deprecated).
 
-geminus and geminish are separate products that share a Honcho workspace. A record belongs to geminus when its metadata says so (below); geminish's mail (`kind: geminise` sessions, `geminise` message metadata) is never read as a geminus record, and the reverse.
+## Default P2P Protocol (Tailscale Layer 1 + PQ Layer 2 + Ed25519 Layer 3)
+
+### Layer composition & framing
+
+1. **Layer 1 (`internal/p2p`)**: Pluggable outer `FrameConn` bearer. Default `geminus PEER` and `geminised node` use `tailscale` (`mode=system`, TCP port `8653`) with length-prefixed stream framing (`WrapNamedStreamFrameConn`). Layer 1 provides authenticated tailnet mesh routing, NAT traversal / DERP TCP-443 fallback, and outer Curve25519 WireGuard transport.
+2. **Layer 2 (`internal/p2pcrypto`)**: Pairwise static `PeerPublic` pinning (`Ed25519` + `X25519` + `ML-KEM-768`), Hybrid PQ `Noise_IK(X25519 + ML-KEM-768)` handshake, Signal-style Double Ratchet with epochal `ML-KEM-768` re-encapsulation (1-RTT full PCS healing), strict `{256, 1024, 4096, k*4096}` bucket padding (inner encrypted `FrameKindData` / `FrameKindCover`), and `40–80ms` stream coalescing. Protects against quantum HNDL (A5), compromised Tailscale control-plane/DERP nodes (A3), and unauthorized tailnet siblings.
+3. **Layer 3 (`internal/p2pwire`, `plugin/geminish/p2p_wire.py`, `p2p_bridge.py`)**: Transport-neutral canonical JSON `PromptEnvelope`, `AskPayload`, `Delta`, and `Output` records signed by the offline Ed25519 owner seed (`geminus_human.key`) bound explicitly to `target_peer_pubkey` (blocking A4 cross-peer redirection), with persistent `(target_peer, session_id, turn_nonce)` replay rejection and `0700`/`0600` (or Windows owner-only DACL) key and `LocalStore` hygiene.
+
+### Tailscale Layer 1 (`mode=system` default & `mode=tsnet` opt-in)
+
+- **Listener bind guard (`mode=system`)**: When `geminised node` / `geminus p2p node` runs with `--tier 1` (default) and no explicit `--listen`/`--udp-listen`/`--tcp-listen`/`--relay` flag, it listens on `tailscale` `mode=system`, addr `:8653`. `TailscaleInspector.LocalBindIPs` queries local `tailscaled` and binds strictly to the host's verified Tailscale IPv4 (`100.64.0.0/10`) and/or IPv6 (`fd7a:115c:a1e0::/48`) interface addresses (`READY TAILSCALE-SYSTEM <ip>:8653`). Wildcard binds (`0.0.0.0`, `::`) and non-Tailscale LAN/WAN bind IPs are rejected with `ErrInvalidTransport`; explicit loopback IP literals (`127.0.0.1:<port>`, `[::1]:<port>`) are allowed for local tests.
+- **Preflight & deterministic peer resolution (`mode=system`)**:
+  - `TailscaleInspector.ResolvePeer` queries local `tailscaled` (`3s` preflight timeout). In standard builds it uses `tailscale.com/client/local` (`&local.Client{}`); in `-tags notsnet` builds it runs `tailscale status --json` and `tailscale ping --c=1 --timeout=2s`.
+  - Fails closed immediately on `BackendState != "Running"` (`ErrTailscaleNeedsLogin` for `NeedsLogin`/`NeedsMachineAuth`, `ErrTailscaleUnavailable` otherwise), expired local or peer keys (`ErrTailscaleKeyExpired`), or offline peers (`ErrTailscalePeerOffline`). Emits a warning on connect if the local node key expires within 7 days.
+  - Peer lookup order: (1) explicit `tailscale_node` override or Tailscale IP literal / full MagicDNS FQDN, (2) unique case-insensitive MagicDNS first label (`mirai.tailnet.ts.net.` → `mirai`), (3) unique case-insensitive `HostName` (duplicate `HostName` without a unique MagicDNS match fails closed with `ErrTailscaleAmbiguousPeer`).
+  - Dials `net.JoinHostPort(ip, "8653")` directly by Tailscale IP literal (preferring `100.64.0.0/10`, then `fd7a:115c:a1e0::/48`) using `noDNSResolver` (zero external DNS queries) and `15s` OS TCP keepalive.
+- **Hardened opt-in `tsnet` (`mode=tsnet`)**: Enabled only via `p2p.tailscale_mode: "tsnet"` or `--listen tailscale:mode=tsnet,...` (disabled under `-tags notsnet`):
+  - Single host-level state directory `<HERMES_HOME>/p2p/tsnet/host` (`0700` dir, `0600` `.geminus-tsnet.lock` and state files; fallback `os.UserConfigDir()/geminus/tsnet/host` if `HERMES_HOME` cannot be resolved) and node name `geminus-<sanitized-os-hostname>`.
+  - Non-interactive `Dial`/`Listen` bound startup to `15s` and abort immediately with `ErrTailscaleNeedsLogin` (closing the server and releasing `.geminus-tsnet.lock`) on `NeedsLogin`/`NeedsMachineAuth` when `TS_AUTHKEY` (or `auth_key_env`) is unset, or on expired node keys.
+  - `tsnetUserLogf` redacts every `http(s)://...` URL and `login.tailscale.com` path (`[REDACTED-TAILSCALE-AUTH-URL]`) plus `tskey-*` secrets (`[REDACTED-TSKEY]`), deduplicates lines, and caps output at 5 distinct lines per minute.
+  - Interactive login is isolated to `geminus p2p tsnet-login`, which refuses to run unless both `stdin` and `stdout` are interactive TTYs.
+
+### Direct-vs-DERP path truth & `require_direct`
+
+`TailscaleInspector.InspectPeerPath` classifies every Tailscale connection into `PathDirect`, `PathDERP`, or `PathUnknown`:
+
+| Classification | Condition | Banner / `/status` / `/proof` output |
+|---|---|---|
+| `PathDirect` | LocalAPI `Status.Peer[k].CurAddr` or bounded `<=1.5s` `PingDisco` `Endpoint` confirms a non-empty UDP `ip:port` and `PeerRelay == ""` | Banner: `◆ P2P DIRECT P2P · tailscale-system (direct <ip:port>, <rtt>) · Noise_IK(X25519+ML-KEM-768)` / `◆ DIRECT P2P (<ip:port>, <rtt>)`; `/status`: `path=direct endpoint=<ip:port> rtt=<rtt> derp=none`; `/proof`: `network_path: DIRECT P2P (verified via Tailscale LocalAPI + Disco)` + `ts_nodes` + `ts_endpoint` |
+| `PathDERP` | `DERPRegionID != 0`, `DERPRegionCode != ""`, `CurAddr == ""` with `Relay != ""`, or `PeerRelay != ""` | Banner: `⚠ P2P RELAYED via Tailscale DERP (<region>, <rtt>) — direct UDP P2P infeasible on this network; E2EE protected by WireGuard + PQ Noise_IK`; `/status`: `path=relayed(tailscale-derp:<region>) endpoint=none rtt=<rtt> direct_infeasible="..."`; `/proof`: `network_path: RELAYED via Tailscale DERP (NOT direct P2P — direct UDP path infeasible)` + `ts_derp` / `ts_peer_relay` + `infeasible` |
+| `PathUnknown` | LocalAPI unavailable or target IP absent from netmap (e.g. raw loopback) | Banner: `⚠ P2P path UNVERIFIED (Tailscale LocalAPI unavailable for target; direct P2P not claimed)`; `/status`: `path=unknown(unverified) endpoint=none`; `/proof`: `network_path: UNVERIFIED (Tailscale LocalAPI unavailable for target; direct P2P not claimed)` |
+
+Every `/proof` report also appends `sibyl_relay:   not used (honcho=disabled · background_ota=disabled)`.
+
+- **Path re-evaluation**: `p2pConnector` runs active `InspectPeerPath` (with `<=1.5s` Disco probe) after initial dial, `/reconnect`, and `/transport` switches, and passive `InspectPeerPathStatusOnly` on each `30s` `FrameKindCover` keepalive tick as well as `/status` and `/proof`. Transitions emit timestamped notices (`◆ [HH:MM:SS] Tailscale path upgraded: ...` or `⚠ [HH:MM:SS] Tailscale path degraded: ...`).
+- **`require_direct: true`**: Enforced fail-closed (`ErrFailClosed` + `ErrTailscaleDirectRequired`) on dial, reconnect, transport switch, and keepalive recheck whenever `Kind != PathDirect`.
+
+### Keepalive, reconnect backoff, and mid-turn no-replay
+
+- **Keepalive & idle timeouts**: `15s` OS TCP keepalive + `30s` Layer 2 encrypted `FrameKindCover` keepalive + `5m` server idle read timeout (`RecvEncryptedWithIdleTimeout`).
+- **Bounded reconnect**: Transient bearer drops retry up to `5` attempts with jittered exponential backoff (`250ms`..`4s`). Non-transient errors (`ErrTailscaleUnavailable`, `ErrTailscaleNotLoggedIn`, `ErrTailscaleNeedsLogin`, `ErrTailscaleKeyExpired`, `ErrTailscalePeerNotFound`, `ErrTailscaleAmbiguousPeer`, `ErrTailscaleDirectRequired`, `ErrPeerUnauthorized`, `ErrInvalidTransport`, `ErrTargetPeerMismatch`) abort immediately with zero retries.
+- **Mid-turn no-replay**: Pre-send socket failures (`ErrPromptNotSent`) reconnect and transmit the prompt once. Drops after `PromptEnvelope` transmission never replay the in-flight prompt; the connector reconnects only for subsequent turns.
+
+### Local identity layout, config schema & fail-closed migration
+
+Default paths under `<HERMES_HOME>` (`~/.hermes` on Unix; `%LOCALAPPDATA%\hermes` or `%USERPROFILE%\.hermes` on Windows):
+
+| Path | Mode | Purpose |
+|---|---|---|
+| `p2p/` (`peers/`, `authorized_clients/`, `tsnet/host/`) | `0700` | Pairwise identity, trust, and opt-in `tsnet` directories |
+| `p2p/identity.key` | `0600` | Local static P2P identity (`Ed25519` + `X25519` + `ML-KEM-768`) |
+| `p2p/identity.pub.json` | `0644` | Public `PeerPublic` bundle shared out of band |
+| `geminus_human.key` | `0600` | Offline owner Ed25519 signing seed (`p2p/owner.key` fallback) |
+| `p2p/peers/<peer>.pub.json` | `0644` | Trusted remote peer `PeerPublic` pinned via `geminus p2p trust` |
+| `p2p/authorized_clients/<client>.pub.json` | `0644` | Client `PeerPublic` bundles allowlisted by `geminised node` |
+| `p2p/owner.pub` (or `geminise.json` `human_pubkeys`) | `0644` / `0600` | Authorized 64-hex Ed25519 owner public keys on `geminised node` |
+| `geminus.json` (`geminus.json.bak`) | `0600` | Optional local preferences (`p2p.default_peer`, `p2p.tailscale_mode`, `p2p.require_direct`, `p2p.auto_update_check`, `p2p.peers.<name>.tailscale_node`, UI preferences) |
+
+- **Zero-config discovery & default route synthesis (`internal/profile`)**: Peers are discovered automatically from `p2p/peers/<name>.pub.json` alongside `geminus.json` `p2p.peers` and `p2p/routes/<name>.json`. Tier 1 peers synthesise `tailscale` (`mode=system`, `<TailscaleNode or peer>:8653`) and ignore legacy `default_transport: "relay"|"relay2"|"nostr"|"udp"`, flat `relay`/`hop1`/`hop2`/`udp`, and per-peer `transports.tailscale` `mode: "tsnet"` settings, emitting a one-line notice.
+- **Tier 2 Tor non-downgrade**: Any peer with `tier: 2`, `onion`, `tor_socks5`, or `default_transport: "tor"` remains strictly on `tor` (`ModeP2PPrivacyTier2`) and is never downgraded to Tailscale.
+- **Migration**: `geminus p2p migrate-config [--dry-run|--apply]` strips deprecated relay/hop/slot/default_transport/per-peer-tsnet fields into minimal config, preserves UI preferences and Tier 2 Tor peers, and saves a `0600` `geminus.json.bak` before atomic `0600` write.
+
+### Pluggable Layer 1 bearers & session switching
+
+Layer 1 bearers implement `FrameConn` (`internal/p2p/bearer.go`) and register with `internal/p2p`'s `Registry` (`tailscale`, `udp`, `relay`, `relay2`, `nostr`, `tor`). Layer 2 and Layer 3 remain identical across all bearers.
+
+- **`tailscale`**: Default `mode=system` (`:8653`) and explicit opt-in `mode=tsnet`.
+- **`udp`**: Direct UDP with BTP rotating demux tags and Silent Drop.
+- **`relay` / `relay2`**: 1-hop or 2-hop zero-ID stateless blind WSS relays (`/v1/events`, 32-byte unidirectional slots).
+- **`nostr`**: Serverless NIP-01 ephemeral events (`kind: 21077`) over WSS relays with fresh ephemeral Schnorr keys and <= 8,192-byte chunking.
+- **`tor`**: Tier 2 SOCKS5 (`ATYP=0x03` remote DNS) to 56-char base32 `.onion:<port>` hidden services.
+- **Explicit switching**: Clients select an explicit bearer with `--transport <name>` or switch mid-session with `/transport [name]` (`OperatorSwitch` with fresh `Noise_IK` handshake preserving `sessionID`, failing closed on error and forbidding Tier 2 -> Tier 1 downgrade). `geminised node` accepts repeatable `--listen <driver>:k=v,...` specs to serve multiple bearers concurrently into one shared worker pool and `LocalStore` (multiple `tsnet` listeners require distinct `state_dir` values).
+
+## Legacy Honcho Protocol (`--legacy-honcho`, deprecated)
+
+Only when explicitly invoked with `--legacy-honcho` (or `"transport": "legacy-honcho"` in `geminus.json`), `geminus` and `geminish`'s resident poller (`bridge.py`) communicate through Honcho. Neither side listens on a port in that mode.
+
+geminus and geminish share a Honcho workspace in legacy mode. A record belongs to geminus when its metadata says so (below); geminish's mail (`kind: geminise` sessions, `geminise` message metadata) is never read as a geminus record, and the reverse.
 
 ## Where things live
 
@@ -242,6 +321,8 @@ Hermes fixes model and reasoning when a session is created and rejects them as o
 
 geminus updates itself from one server (`cmd/geminus-latest-channel`), which builds each release from the source, signs it and hands it out. Base address: `https://sibyl.haunted.fail/geminus/updates`, or `GEMINUS_UPDATES_URL`.
 
+In default P2P sessions, automatic startup and periodic background OTA polling are **disabled by default** (`p2p.auto_update_check: false`). Updates are fetched only when the user explicitly runs `geminus update` or `/update` (Tier 1 only unless `--no-ota` is passed; completely disabled in Tier 2 Tor and `--p2p`).
+
 | Method and path | What it is |
 |---|---|
 | `GET <base>/latest` | The manifest of the newest release |
@@ -329,10 +410,3 @@ When `e2ee_url` is configured, `geminus-e2ee-proxy` also serves an in-memory, ep
   - `header[38:46]` = `uint64` big-endian monotonic `chunk_seq` (starting at 1)
   - Key/nonce derived via HKDF-SHA256 (`"geminus-e2ee-v1:stream"` / `"geminus-e2ee-v1:stream-nonce"` with `chunk_seq` XORed into the last 8 bytes of the 12-byte nonce); AAD = `header[0:46]`.
 - `/_stream/*` traffic is strictly ephemeral (bounded in-memory ring buffer, never written to Honcho or disk). At turn end, the bridge still writes the authoritative signed `output` (`final=true`) message to Honcho, and `geminus` reconciles against already-streamed tokens without duplicating text. Older proxies or hosts without `e2ee_url` fall back seamlessly to Honcho polling.
-### Pluggable Layer 1 P2P Transports and Per-Session Switching
-
-Layer 1 bearers implement `FrameConn` (`internal/p2p/bearer.go`) and register with the `internal/p2p` `Registry` (`udp`, `relay`, `relay2`, `tor`, `nostr`, `tailscale`). Layer 2 (`Noise_IK(X25519 + ML-KEM-768)` + Double Ratchet + bucket padding) and Layer 3 (Ed25519 target-bound owner signatures + fail-closed policy) remain identical across every registered bearer.
-
-- **`nostr` (serverless, zero external Go dependencies)**: publishes NIP-01 ephemeral events (`kind: 21077`) signed with fresh ephemeral BIP-340 Schnorr keys, routed via opaque `#p` tags derived from unidirectional 32-byte slots (`SHA256("geminus-nostr-slot-v1:" || slot)`), fanned out across multiple WSS relays with event-ID deduplication and <= 8,192-byte chunking/reassembly.
-- **`tailscale`**: supports embedded rootless `tsnet` (`mode: "tsnet"`, bundled in standard releases and removable via `-tags notsnet`, reading auth keys only from env var `auth_key_env` / `TS_AUTHKEY`) and OS-managed Tailscale TCP (`mode: "system"`, zero dependencies). Both wrap the resulting `net.Conn` with length-prefixed framing beneath Layer 2 PQ Noise_IK.
-- **Multi-transport config & switching**: `geminus.json` preserves legacy flat peer fields while supporting per-peer `default_transport` and `transports` maps. Clients select transports via `--transport <name>` or switch mid-session via `/transport [name]` (an explicit human `OperatorSwitch` that performs a fresh Noise_IK handshake while preserving `sessionID`, failing closed on error). `geminised node` accepts repeatable `--listen <driver>:k=v,...` specs to serve multiple transports concurrently into one shared worker pool and `LocalStore`.

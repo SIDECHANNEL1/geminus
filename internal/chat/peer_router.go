@@ -2,31 +2,40 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/SIDECHANNEL1/geminus/internal/honcho"
+	"github.com/SIDECHANNEL1/geminus/internal/p2p"
 	"github.com/SIDECHANNEL1/geminus/internal/profile"
 	"github.com/SIDECHANNEL1/geminus/internal/version"
 	"github.com/SIDECHANNEL1/geminus/internal/wire"
 )
 
-const unifiedDiscoveryTimeout = 5 * time.Second
+const (
+	unifiedDiscoveryTimeout   = 5 * time.Second
+	tailscaleDiscoveryTimeout = 1500 * time.Millisecond
+)
 
-// peerEntry describes a peer discovered across local P2P routes and/or Honcho.
+// peerEntry describes a peer discovered across local P2P trust files/routes
+// and (only when legacy Honcho mode is explicitly opted into) Honcho.
 type peerEntry struct {
-	Name      string
-	HasP2P    bool
-	InHoncho  bool
-	Local     bool
-	Reported  bool
-	Harnesses []wire.Harness
-	Seen      time.Time
-	Home      string
+	Name             string
+	HasP2P           bool
+	IsTier2          bool
+	TailscaleSummary string
+	InHoncho         bool
+	Local            bool
+	Reported         bool
+	Harnesses        []wire.Harness
+	Seen             time.Time
+	Home             string
 }
 
 func isLegacyTransport(transport string) bool {
@@ -34,10 +43,72 @@ func isLegacyTransport(transport string) bool {
 	return t == "legacy-honcho" || t == "honcho"
 }
 
-// discoverUnifiedPeers returns the merged sorted list of peers from local P2P
-// routes and (when includeHoncho is true and Honcho is configured/reachable)
-// the Honcho workspace directory. It never fails if Honcho is absent or
-// temporarily unreachable while local P2P peers exist.
+func formatTailscaleDiscoveryRTT(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%.1fms", float64(d)/float64(time.Millisecond))
+}
+
+func summarizeLocalTailscalePeer(
+	ctx context.Context,
+	ins p2p.TailscaleInspector,
+	peerName, overrideNode string,
+) (summary string, daemonUnavailable bool) {
+	if ins == nil {
+		return "", true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tctx, cancel := context.WithTimeout(ctx, tailscaleDiscoveryTimeout)
+	defer cancel()
+
+	info, err := ins.ResolvePeer(tctx, peerName, overrideNode)
+	if err != nil {
+		switch {
+		case errors.Is(err, p2p.ErrTailscaleNeedsLogin), errors.Is(err, p2p.ErrTailscaleNotLoggedIn):
+			return "tailscale not logged in", true
+		case errors.Is(err, p2p.ErrTailscaleUnavailable):
+			return "", true
+		case errors.Is(err, p2p.ErrTailscaleKeyExpired):
+			return "tailscale key expired", false
+		case errors.Is(err, p2p.ErrTailscalePeerOffline):
+			return "tailscale offline", false
+		case errors.Is(err, p2p.ErrTailscalePeerNotFound):
+			return "not found in tailnet", false
+		case errors.Is(err, p2p.ErrTailscaleAmbiguousPeer):
+			return "ambiguous tailnet hostname", false
+		default:
+			return "", false
+		}
+	}
+
+	rep, ierr := ins.InspectPeerPathStatusOnly(tctx, info.IP)
+	if ierr == nil {
+		switch rep.Kind {
+		case p2p.PathDirect:
+			if rtt := formatTailscaleDiscoveryRTT(rep.Latency); rtt != "" {
+				return fmt.Sprintf("tailscale online (%s) · DIRECT P2P (%s, %s)", info.IP, rep.Endpoint, rtt), false
+			}
+			return fmt.Sprintf("tailscale online (%s) · DIRECT P2P (%s)", info.IP, rep.Endpoint), false
+		case p2p.PathDERP:
+			return fmt.Sprintf("tailscale online (%s) · RELAYED via Tailscale DERP (%s)", info.IP, rep.DERPLabel()), false
+		}
+	}
+	if info.CurAddr != "" && info.PeerRelay == "" {
+		return fmt.Sprintf("tailscale online (%s) · DIRECT P2P (%s)", info.IP, info.CurAddr), false
+	}
+	if info.Relay != "" {
+		return fmt.Sprintf("tailscale online (%s · DERP %s)", info.IP, info.Relay), false
+	}
+	return fmt.Sprintf("tailscale online (%s)", info.IP), false
+}
+
+// discoverUnifiedPeers returns the sorted list of trusted local P2P peers
+// (enriched with local Tailscale reachability/path summaries when available)
+// and, strictly when includeHoncho is true, peers from the legacy Honcho
+// workspace directory.
 func discoverUnifiedPeers(
 	ctx context.Context,
 	cfg profile.LocalConfig,
@@ -45,12 +116,26 @@ func discoverUnifiedPeers(
 	includeHoncho bool,
 ) (peers []peerEntry, honchoDefault string, workspace string) {
 	byName := map[string]*peerEntry{}
+	ins := p2p.SystemTailscaleInspector()
+	daemonDown := ins == nil
 	for _, name := range cfg.ListP2PPeers(home) {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
-		byName[name] = &peerEntry{Name: name, HasP2P: true}
+		entry := &peerEntry{Name: name, HasP2P: true}
+		if peerCfg, ok := cfg.ResolveP2PPeerIn(name, home); ok {
+			if peerCfg.IsTier2() {
+				entry.IsTier2 = true
+			} else if !daemonDown {
+				summary, unavail := summarizeLocalTailscalePeer(ctx, ins, name, peerCfg.TailscaleNode)
+				entry.TailscaleSummary = summary
+				if unavail && summary == "" {
+					daemonDown = true
+				}
+			}
+		}
+		byName[name] = entry
 	}
 
 	if includeHoncho {
@@ -114,7 +199,14 @@ func peerEntryDesc(e peerEntry, now time.Time) string {
 		badge = "[P2P]"
 	}
 	if !e.InHoncho {
-		return fmt.Sprintf("%-13s  P2P peer  %s", "REMOTE", badge)
+		switch {
+		case e.IsTier2:
+			return fmt.Sprintf("%-13s  P2P peer · tor (.onion, tier2)  %s", "REMOTE", badge)
+		case e.TailscaleSummary != "":
+			return fmt.Sprintf("%-13s  P2P peer · %s  %s", "REMOTE", e.TailscaleSummary, badge)
+		default:
+			return fmt.Sprintf("%-13s  P2P peer  %s", "REMOTE", badge)
+		}
 	}
 	loc := "REMOTE"
 	if e.Local {
@@ -130,6 +222,9 @@ func peerEntryDesc(e peerEntry, now time.Time) string {
 	hList := strings.Join(ids, " ")
 	if hList == "" {
 		hList = "no agent program found"
+	}
+	if e.TailscaleSummary != "" {
+		return fmt.Sprintf("%-13s  %s  (bridge seen %s · %s)  %s", loc, hList, since(now.Sub(e.Seen)), e.TailscaleSummary, badge)
 	}
 	return fmt.Sprintf("%-13s  %s  (bridge seen %s)  %s", loc, hList, since(now.Sub(e.Seen)), badge)
 }
@@ -155,22 +250,51 @@ func peerOptions(peers []peerEntry, now time.Time) []option {
 	return opts
 }
 
+func formatMissingPeersGuidance(home string) string {
+	peersDir := "<HERMES_HOME>/p2p/peers"
+	if strings.TrimSpace(home) != "" {
+		peersDir = filepath.Join(home, "p2p", "peers")
+	}
+	return fmt.Sprintf(
+		"geminus: p2p: fail-closed: no trusted P2P peers found in %s (run 'geminus p2p init' to generate local keys, then 'geminus p2p trust <PEER> <pub.json>' to trust a peer)",
+		peersDir,
+	)
+}
+
+func formatUntrustedPeerGuidance(peerName, home string) string {
+	safe := sanitize(strings.TrimSpace(peerName))
+	if safe == "" {
+		safe = "<PEER>"
+	}
+	pubPath := filepath.Join("<HERMES_HOME>", "p2p", "peers", safe+".pub.json")
+	if strings.TrimSpace(home) != "" {
+		pubPath = filepath.Join(home, "p2p", "peers", safe+".pub.json")
+	}
+	return fmt.Sprintf(
+		"geminus: p2p: fail-closed: peer %q has no trusted public key at %s (run 'geminus p2p init' if local keys are not yet initialized, then 'geminus p2p trust %s <pub.json>'; silent fallback to Honcho or legacy relays is disabled)",
+		safe, pubPath, safe,
+	)
+}
+
+func runPersonaListCommand(ctx context.Context, req request, out, errw io.Writer) int {
+	cfg, _ := profile.LoadLocalConfig()
+	if req.legacyHoncho || isLegacyTransport(cfg.Transport) {
+		code, _ := runHonchoSession(ctx, req, false, strings.NewReader(""), nil, out, errw)
+		return code
+	}
+	return runUnifiedPersonaList(ctx, out, errw)
+}
+
 func runUnifiedPersonaList(ctx context.Context, out, errw io.Writer) int {
 	cfg, _ := profile.LoadLocalConfig()
 	home, _ := profile.HermesHome()
-	peers, _, ws := discoverUnifiedPeers(ctx, cfg, home, true)
+	peers, _, _ := discoverUnifiedPeers(ctx, cfg, home, false)
 	pr := newPrinter(out, isTerminal(out) && os.Getenv("NO_COLOR") == "")
 	if len(peers) == 0 {
-		fmt.Fprintln(errw, "geminus: no personas found (configure P2P peers in geminus.json or Honcho in honcho.json)")
+		fmt.Fprintln(errw, formatMissingPeersGuidance(home))
 		return 1
 	}
-	title := "Personas"
-	if ws != "" {
-		title = "Personas (P2P + Honcho workspace " + oneLine(ws) + ")"
-	} else {
-		title = "Personas (P2P)"
-	}
-	pr.line(pr.bold(title))
+	pr.line(pr.bold("Personas (Tailscale P2P)"))
 	pr.showOptions(peerOptions(peers, time.Now()))
 	return 0
 }
@@ -207,7 +331,7 @@ func pickUnifiedPeer(
 
 	if lv, pr, _, runCtx, stop, ok := startP2PLive(ctx, in, out, clawdOn); ok {
 		defer stop()
-		subtitle := "P2P and legacy Honcho peers"
+		subtitle := "Trusted Tailscale P2P peers · honcho=disabled"
 		if workspace != "" {
 			subtitle = "P2P + Honcho workspace " + oneLine(workspace)
 		}
@@ -234,7 +358,7 @@ func pickUnifiedPeer(
 
 	// Non-TTY / piped line mode.
 	pr := newPrinter(out, isTerminal(out) && os.Getenv("NO_COLOR") == "")
-	title := "Personas"
+	title := "Personas (Tailscale P2P)"
 	if workspace != "" {
 		title = "Personas (P2P + Honcho workspace " + oneLine(workspace) + ")"
 	}
@@ -310,9 +434,10 @@ func handleP2PLinePersona(ctx context.Context, line string, cfg p2pConfig, out i
 	return "", true
 }
 
-// runUnifiedSession coordinates normal geminus invocations across both P2P and
-// legacy Honcho transports so every peer is reachable at startup and via
-// /persona without breaking backward compatibility.
+// runUnifiedSession routes normal geminus invocations fail-closed over
+// Tailscale-default P2P with zero silent fallback to Honcho, Sibyl relays,
+// Nostr, or push. Legacy Honcho is used strictly when --legacy-honcho (or
+// geminus.json transport: "legacy-honcho") is explicitly requested.
 func runUnifiedSession(ctx context.Context, req request, in io.Reader, out, errw io.Writer) int {
 	var sharedLines <-chan string
 	if !isTerminal(in) {
@@ -326,27 +451,54 @@ func runUnifiedSession(ctx context.Context, req request, in io.Reader, out, errw
 	resumeLatest := req.latest
 
 	for {
-		cfg, _ := profile.LoadLocalConfig()
+		cfg, lerr := profile.LoadLocalConfig()
+		if lerr != nil {
+			fmt.Fprintf(errw, "geminus: %s\n", sanitize(lerr.Error()))
+			return 1
+		}
 		home, _ := profile.HermesHome()
 		useLegacyOnly := req.legacyHoncho || isLegacyTransport(cfg.Transport)
 
-		if targetName == "" && resumeID == "" && !resumeLatest && !useLegacyOnly {
+		if useLegacyOnly {
+			honchoReq := req
+			honchoReq.persona = targetName
+			honchoReq.harness = harnessOverride
+			honchoReq.cwd = cwdOverride
+			honchoReq.resume = resumeID
+			honchoReq.latest = resumeLatest
+			code, nextPeer := runHonchoSession(ctx, honchoReq, false, in, sharedLines, out, errw)
+			if nextPeer == "" {
+				return code
+			}
+			targetName = nextPeer
+			harnessOverride = ""
+			cwdOverride = ""
+			resumeID = ""
+			resumeLatest = false
+			continue
+		}
+
+		if resumeID != "" || resumeLatest {
+			fmt.Fprintln(errw, "geminus: p2p: fail-closed: --continue and --resume apply only to deprecated Honcho sessions (pass --legacy-honcho explicitly, or use /new <session-id> in P2P)")
+			return 1
+		}
+
+		if targetName == "" {
 			if explicit := cfg.ExplicitDefaultP2PPeer(); explicit != "" {
-				if _, ok := cfg.ResolveP2PPeerIn(explicit, home); ok {
-					targetName = explicit
-				}
+				targetName = explicit
 			}
 		}
 
-		if targetName == "" && resumeID == "" && !resumeLatest && !useLegacyOnly {
-			peers, honchoDefault, ws := discoverUnifiedPeers(ctx, cfg, home, true)
+		if targetName == "" {
+			peers, _, _ := discoverUnifiedPeers(ctx, cfg, home, false)
 			switch {
-			case honchoDefault != "":
-				targetName = honchoDefault
+			case len(peers) == 0:
+				fmt.Fprintln(errw, formatMissingPeersGuidance(home))
+				return 1
 			case len(peers) == 1:
 				targetName = peers[0].Name
-			case len(peers) > 1:
-				picked, ok := pickUnifiedPeer(ctx, peers, ws, cfg, req, in, sharedLines, out)
+			default:
+				picked, ok := pickUnifiedPeer(ctx, peers, "", cfg, req, in, sharedLines, out)
 				if !ok {
 					return 0
 				}
@@ -354,31 +506,15 @@ func runUnifiedSession(ctx context.Context, req request, in io.Reader, out, errw
 			}
 		}
 
-		if !useLegacyOnly && resumeID == "" && !resumeLatest && targetName != "" {
-			if _, ok := cfg.ResolveP2PPeerIn(targetName, home); ok {
-				code, nextPeer := runDefaultP2PSession(
-					ctx, req, cfg, home, targetName, harnessOverride, cwdOverride,
-					in, sharedLines, out, errw,
-				)
-				if nextPeer == "" {
-					return code
-				}
-				targetName = nextPeer
-				harnessOverride = ""
-				cwdOverride = ""
-				resumeID = ""
-				resumeLatest = false
-				continue
-			}
+		if _, ok := cfg.ResolveP2PPeerIn(targetName, home); !ok {
+			fmt.Fprintln(errw, formatUntrustedPeerGuidance(targetName, home))
+			return 1
 		}
 
-		honchoReq := req
-		honchoReq.persona = targetName
-		honchoReq.harness = harnessOverride
-		honchoReq.cwd = cwdOverride
-		honchoReq.resume = resumeID
-		honchoReq.latest = resumeLatest
-		code, nextPeer := runHonchoSession(ctx, honchoReq, !useLegacyOnly, in, sharedLines, out, errw)
+		code, nextPeer := runDefaultP2PSession(
+			ctx, req, cfg, home, targetName, harnessOverride, cwdOverride,
+			in, sharedLines, out, errw,
+		)
 		if nextPeer == "" {
 			return code
 		}

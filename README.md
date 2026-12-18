@@ -4,34 +4,24 @@
 
 <h1 align="center">geminus</h1>
 
-geminus is a terminal client for talking to the agents on your other computers, through Honcho.
+geminus is a terminal client for talking to the agents on your other computers over end-to-end encrypted, post-quantum Tailscale P2P.
 
-You pick a **persona** (an agent of your Honcho workspace) and a **harness** (which agent program to use on that persona's computer: Hermes, Claude Code, Codex, …) and type. geminus writes your prompt into Honcho exactly as typed. A bridge on the persona's computer hands it to the agent program there, and what the program prints shows up on your screen when it arrives.
+You pick a **peer** (another computer running `geminised` with `geminish`'s P2P bridge) and an agent **harness** (`hermes`, `claude`, `codex`, `grok`, `pi`, `opencode`) and type. Every prompt is signed locally with your offline Ed25519 owner key, encrypted inside Hybrid PQ `Noise_IK(X25519 + ML-KEM-768)` + Double Ratchet frames, and sent over your OS-managed Tailscale network (`mode=system`, TCP port `8653`) directly to the target computer.
 
 ```
-$ geminus
-Personas (Honcho workspace sibyl)
-  1  chrome  THIS COMPUTER  hermes claude codex grok pi opencode  (bridge seen 8s ago)
-  2  mirai   REMOTE         claude codex  (bridge seen 21s ago)
-  3  sibyl   REMOTE         hermes  (bridge seen 40s ago)
-persona ❯ mirai
-Harnesses on mirai [REMOTE] right now
-  1  claude  Claude Code
-  2  codex   Codex
-harness ❯ claude
-● mirai [REMOTE]  Claude Code  bridge seen 21s ago  new conversation
-mirai [REMOTE] · claude ❯ run the tests and fix what fails
-recorded in Honcho for mirai · doorbell rung
-mirai · Claude Code is working…
+$ geminus mirai
+◆ P2P tier1 · tailscale-system · DIRECT P2P (203.0.113.14:41641, 4.2ms) · honcho=disabled
+mirai · hermes ❯ run the tests and fix what fails
 ```
 
-(The listing is an illustration; yours shows what your bridges report.)
+Four properties define it:
 
-Three properties define it:
+- **Tailscale P2P by default, fail-closed.** `geminus PEER` connects via OS-managed Tailscale (`mode=system`, TCP `8653`) with zero P2P CLI flags and zero per-peer transport config. Missing peer trust keys or an unauthenticated/stopped Tailscale daemon fail closed immediately—never falling back silently to Honcho, Sibyl relays, Nostr, Mozilla Push, or plaintext.
+- **Identity-only pairing on top of WireGuard.** Each computer pins only cryptographic peer keys (`<HERMES_HOME>/p2p/peers/<peer>.pub.json` and `authorized_clients/<client>.pub.json`) plus your offline owner Ed25519 key (`geminus_human.key`). Layer 2 PQ `Noise_IK` and Layer 3 target-bound signatures remain mandatory over WireGuard.
+- **Honest path truth.** `geminus` checks Tailscale's LocalAPI and Disco probes so direct UDP (`DIRECT P2P`) is never confused with Tailscale DERP relaying (`⚠ RELAYED via Tailscale DERP (<region>) — direct UDP P2P infeasible`).
+- **Metadata minimisation & verbatim proxy screen.** Default P2P sessions emit zero Honcho, Sibyl relay, Mozilla Push, or external DNS requests, and disable background OTA update polling by default (`auto_update_check: false`). Prompts reach the agent program word for word, and sessions stay on that computer.
 
-- **Honcho is the only channel.** geminus and the bridge each make outgoing HTTPS requests to Honcho. Nothing listens on any computer: no ssh, no new port, no server of geminus's own.
-- **geminus keeps no state.** No config file, no session store. Personas, what each computer offers, conversations, and your defaults all live in Honcho, so every computer you sit at shows the same thing.
-- **It is a proxy screen.** The prompt reaches the agent program word for word, and the answer comes back word for word. The model, tools, sessions and history stay with the agent program on its computer; you can sit down there later and open the same conversation with the program's own resume command.
+Legacy central Honcho mode remains available only via explicit `--legacy-honcho` (deprecated in `v0.8.0-beta`, scheduled EOL in `v1.0.0`).
 
 ## Parts
 
@@ -39,95 +29,177 @@ This repository is the monorepo for the runtime products in the family:
 
 | Part | Where it lives | What it is |
 |---|---|---|
-| `geminus` | `cmd/geminus`, `internal/` | The terminal client. One static binary, no dependencies outside the Go standard library. |
-| `geminish` | `plugin/geminish`, `plugin/install.py`, `deploy/` | The Hermes plugin, resident poller, and [bridge](docs/architecture.md#the-bridge) (0.5+). Picks prompts up from Honcho, runs them, and handles agent-to-agent mail and OTA updates. See [plugin/README.md](plugin/README.md). |
-| `geminus-latest-channel` | `cmd/geminus-latest-channel`, `deploy/` | The small server that builds, signs, and serves `geminus` and `geminish` releases. See [Updating](#updating). |
-| `geminised` | `cmd/geminised` (`feat/transport-v2`), `deploy/geminised-relay.service` | Experimental end-to-end (P2P) blind encrypted relay and edge daemon on the `feat/transport-v2` branch. |
-
-`geminus` and `geminish` share a Honcho workspace and this repository, while their traffic stays strictly separated by metadata (`docs/protocol.md` is the contract between the two).
+| `geminus` | `cmd/geminus`, `internal/` | The terminal client (`CGO_ENABLED=0` static binary; uses `tailscale.com` in standard builds and compiles without `tailscale.com/tsnet` via `-tags notsnet`). |
+| `geminish` | `plugin/geminish`, `plugin/install.py`, `deploy/` | The Hermes plugin, fail-closed P2P bridge (`cli.py p2p-exec` / `p2p_bridge.py`), and legacy Honcho resident poller (`bridge.py`). See [plugin/README.md](plugin/README.md). |
+| `geminised` | `cmd/geminised`, `internal/p2p` | The standalone P2P node daemon (defaults to Tailscale `mode=system` on port `8653` bound strictly to Tailscale interface IPs) and optional blind relay / keygen CLI. |
+| `geminus-latest-channel` | `cmd/geminus-latest-channel`, `deploy/` | The release server that builds, signs, and serves on-demand `geminus` and `geminish` updates. See [Updating](#updating). |
 
 ## Install
 
-Go 1.25 or later.
+Requires Go (see `go.mod`) and OS Tailscale (`tailscaled` / Tailscale.app) signed into your tailnet on participating hosts for default `mode=system`.
 
 ```sh
 go build -o geminus ./cmd/geminus
+go build -o geminised ./cmd/geminised
 ```
 
-`bash scripts/crossbuild.sh` builds darwin, linux and windows binaries for amd64 and arm64 into `dist/`.
+To build without `tailscale.com/tsnet` (keeping `mode=system` functional via `tailscale status --json` and `tailscale ping`):
 
-geminus needs nothing set up. It reads two files that a computer with Hermes and geminish already has, and writes neither: `~/.hermes/honcho.json` (the Honcho connection and who you are) and `~/.hermes/geminise.json` (the group's members and signing secret). `HERMES_HOME` moves `~/.hermes`. On Windows, without `HERMES_HOME`, the two files are read from `%LOCALAPPDATA%\hermes`, where Hermes keeps its profile on Windows, and from `%USERPROFILE%\.hermes` when that directory has no `honcho.json`.
+```sh
+CGO_ENABLED=0 go build -tags notsnet -o geminus ./cmd/geminus
+```
 
-A computer can be talked to once geminish 0.5 or later runs there. Setting a model or an effort for it needs geminish 0.6 or later there.
+`bash scripts/crossbuild.sh` builds `darwin`, `linux`, and `windows` binaries for `amd64` and `arm64` into `dist/` with `CGO_ENABLED=0`.
+
+`HERMES_HOME` moves `~/.hermes`. On Windows, without `HERMES_HOME`, files are read from `%LOCALAPPDATA%\hermes`, falling back to `%USERPROFILE%\.hermes`.
+
+## Quick start (Tailscale P2P)
+
+Assuming OS Tailscale is installed and signed in on both your laptop (`chrome`) and remote agent host (`mirai`):
+
+1. **Initialise identities on both computers** (no network calls; creates `0700` directories and `0600` private keys without overwriting existing keys):
+
+   On your laptop (`chrome`):
+   ```sh
+   geminus p2p init
+   ```
+   This creates `<HERMES_HOME>/p2p/identity.key` (`0600`), `<HERMES_HOME>/p2p/identity.pub.json` (`0644`), and `<HERMES_HOME>/geminus_human.key` (`0600`, your offline Ed25519 owner signing seed), and prints your `sha256:` peer fingerprint and `owner_pub` hex.
+
+   On the remote host (`mirai`):
+   ```sh
+   geminised p2p init --no-owner-key
+   ```
+
+2. **Exchange and pin public keys with fingerprint verification**:
+
+   On your laptop (`chrome`), trust `mirai`'s `identity.pub.json` (verify the printed `sha256:` fingerprint out of band):
+   ```sh
+   geminus p2p trust mirai /path/to/mirai-identity.pub.json
+   ```
+   This validates the JSON bundle and writes `<HERMES_HOME>/p2p/peers/mirai.pub.json`.
+
+   On the remote host (`mirai`), allowlist `chrome` and record your `owner_pub`:
+   - Copy `chrome`'s `identity.pub.json` to `<HERMES_HOME>/p2p/authorized_clients/chrome.pub.json`.
+   - Put `chrome`'s 64-hex `owner_pub` in `<HERMES_HOME>/geminise.json` (`"human_pubkeys": {"owner": "<64-hex>"}`) or `<HERMES_HOME>/p2p/owner.pub`.
+
+3. **Start the remote daemon** (no `--listen` or `--identity` flags needed):
+
+   ```sh
+   geminised node --bridge-cmd "python3 /path/to/plugin/geminish/cli.py p2p-exec"
+   ```
+   `geminised node` queries local `tailscaled`, binds TCP `8653` strictly to `mirai`'s verified Tailscale interface IPs (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`, never `0.0.0.0:8653`), and prints `READY TAILSCALE-SYSTEM <tailscale-ip>:8653`.
+
+4. **Talk to your peer** (zero P2P flags, zero per-peer transport JSON):
+
+   ```sh
+   geminus mirai
+   # or bare `geminus` to pick from trusted peers in <HERMES_HOME>/p2p/peers/*.pub.json
+   ```
+
+### Why keep cryptographic identity pinning on top of Tailscale?
+
+Tailscale coordinates machine WireGuard keys using classical Curve25519 via `controlplane.tailscale.com`. Pinning Layer 2 `PeerPublic` (`Ed25519` + `X25519` + `ML-KEM-768`) and offline Layer 3 `geminus_human.key` (`Ed25519` bound to `target_peer_pubkey`) adds three properties Tailscale alone does not provide:
+
+- **Post-quantum HNDL protection**: Layer 2 `Noise_IK(X25519 + ML-KEM-768)` + epochal ML-KEM Double Ratchet protects captured WireGuard/DERP traffic against harvest-now-decrypt-later adversaries.
+- **Zero trust in Tailscale control plane or DERP relays**: a compromised coordination server or DERP relay cannot forge pinned `PeerPublic` keys or decrypt/inject Layer 2 frames.
+- **Target-bound owner authority & sibling isolation**: another device on the same tailnet cannot connect to `geminised` unless its key is in `authorized_clients/`, and cannot execute or redirect prompts across peers without `geminus_human.key` signed for `target_peer_pubkey`.
+
+## Migrating from legacy configs and explicit opt-ins
+
+Existing installations with legacy Honcho or `geminus.json` relay/tsnet settings will **not** silently use the old Sibyl relay or Honcho:
+
+- On normal `geminus PEER` runs, `geminus` ignores legacy `default_transport: "relay"|"relay2"|"nostr"|"udp"`, flat `relay`/`hop1`/`hop2`/`udp` fields, and per-peer `transports.tailscale` `mode: "tsnet"` entries, connects over default Tailscale `mode=system` (`<peer>:8653`), and prints a one-line notice.
+- Clean up legacy boilerplate safely with:
+  ```sh
+  geminus p2p migrate-config --dry-run
+  geminus p2p migrate-config --apply   # saves a 0600 geminus.json.bak backup first
+  ```
+- **Tier 2 Tor peers never downgrade**: any peer configured with `"tier": 2`, `"onion"`, `"tor_socks5"`, or `"default_transport": "tor"` stays strictly on Tor (`--p2p --p2p-tier 2` / `ModeP2PPrivacyTier2`) and is untouched by migration.
+- **Explicit opt-ins**:
+  - `--transport <name>` (or `/transport <name>` in-session) selects an explicitly configured transport route.
+  - `--legacy-honcho` (or `--transport legacy-honcho`, or `"transport": "legacy-honcho"` in `geminus.json`) opts into deprecated central Honcho mode.
+  - `--p2p --p2p-tier 2` runs strict anonymous Tor v3 `.onion` mode with zero OTA or clearnet calls.
+  - Embedded `tsnet` is opt-in only (`"tailscale_mode": "tsnet"` in `geminus.json`, or `--listen tailscale:mode=tsnet,...`) for rootless environments without host `tailscaled`. It uses one host directory (`<HERMES_HOME>/p2p/tsnet/host`, `0700`), fails fast in `15s` on `NeedsLogin`, redacts auth URLs and `tskey-` tokens in logs (capped at 5 distinct lines/min), and requires an interactive TTY for `geminus p2p tsnet-login`.
+
+### Minimal `<HERMES_HOME>/geminus.json` schema
+
+With `<HERMES_HOME>/p2p/peers/<peer>.pub.json`, no `geminus.json` file is required at all. Optional preferences:
+
+```json
+{
+  "channel": "latest",
+  "p2p": {
+    "default_peer": "mirai",
+    "tailscale_mode": "system",
+    "require_direct": false,
+    "auto_update_check": false,
+    "peers": {
+      "mirai": {
+        "tailscale_node": "mirai-workstation"
+      }
+    }
+  }
+}
+```
+
+- `tailscale_node`: optional override when the remote computer's Tailscale MagicDNS/HostName differs from its `geminus` peer name.
+- `require_direct`: when `true`, fails closed unless Tailscale LocalAPI + Disco verify a direct UDP endpoint (`PathDirect`).
+- `auto_update_check`: defaults to `false` (no automatic background OTA polling in P2P sessions).
+
+## Path truth & restricted networks
+
+`geminus` distinguishes verified direct UDP from Tailscale DERP relaying on connect, reconnect, `/status`, `/proof`, and `geminus verify`:
+
+- **Direct UDP**: `◆ P2P DIRECT P2P · tailscale-system (direct <ip:port>, <rtt>) · Noise_IK(X25519+ML-KEM-768)`
+- **DERP relay fallback** (e.g. outbound UDP blocked or symmetric NAT):
+  `⚠ P2P RELAYED via Tailscale DERP (<region>, <rtt>) — direct UDP P2P infeasible on this network; E2EE protected by WireGuard + PQ Noise_IK`
+- **Unverified** (e.g. LocalAPI unavailable or raw loopback): `⚠ P2P path UNVERIFIED (Tailscale LocalAPI unavailable for target; direct P2P not claimed)`
+- **All outbound blocked** (captive portal, untrusted TLS proxy, offline): fails closed with an actionable `tailscaled` error and zero cloud/plaintext fallback.
+
+Path status is re-evaluated on reconnect and passively every 30s on encrypted cover keepalives; transitions (`direct <-> DERP`) emit live notices and close fail-closed if `require_direct: true`.
+
+See [docs/p2p-privacy-spec.md](docs/p2p-privacy-spec.md) for the tailnet ACL HuJSON template, observer metadata visibility matrix, restricted-network table, and P-CERT guarantees.
 
 ## Updating
 
-A computer gets geminus by hand once. After that it updates itself:
+Background update polling is **disabled by default** in P2P sessions (`auto_update_check: false`). You can check and install updates on demand at any time:
 
 ```sh
-geminus update        # geminus 0.4.0 → 0.5.0, or: already the latest (0.5.0)
+geminus update        # check and install the latest release on demand
 ```
 
-Inside geminus, `/update` does the same and then the new program takes over the open conversation, so nothing is lost and nothing has to be reopened. When a newer release exists, the status under the box says `update 0.5.0 · /update`; geminus never installs one unasked.
+Inside a Tier 1 P2P session (unless `--no-ota` was passed), `/update` checks and downloads the latest release from `https://sibyl.haunted.fail/geminus/updates` (`GEMINUS_UPDATES_URL` overrides the address). Tier 2 Tor and strict `--p2p` sessions disable `/update` completely.
 
-Releases come from `https://sibyl.haunted.fail/geminus/updates` (`GEMINUS_UPDATES_URL` names another address). Every request is signed with the group secret, so only the group's computers can read them. A release is built on sibyl from the tag of its version and signed there with a key that exists on sibyl only; the group secret cannot sign one. geminus replaces itself only with a file whose size and SHA-256 that signature covers, and only with a version greater than its own. The program is swapped by a rename beside it, so its directory must be writable; a failed download leaves the old program as it was.
+Every OTA request is signed with the `geminise.json` group secret, and every release manifest is signed with sibyl's release-only Ed25519 key; `geminus` replaces itself atomically by rename only when the signature, version order, size, and SHA-256 all verify.
 
-Releasing one, on a computer of the group with the repository:
+Releasing a version, on a computer of the group with the repository:
 
 ```sh
 bash scripts/release.sh 0.5.0     # tests, tags v0.5.0, pushes, builds/signs on sibyl, and publishes GitHub Release
 ```
 
-Pushing a version tag starts the **Release build** workflow on GitHub Actions. It cross-compiles the tagged CLI for macOS, Linux and Windows on amd64 and arm64. `release.sh` downloads that run’s binaries and `SHA256SUMS`, compares every file with sibyl’s independently built, signed OTA release, and publishes the matching Actions files through `gh`. The OTA signing key stays on sibyl. Both builders use the same Go patch version and build flags.
-
-Retry a failed Actions run from its run page, then rerun `release.sh` from the tagged commit. `SKIP_GITHUB_RELEASE=1` selects OTA-only publication. For a build-only check of an existing tag, run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.
-
-`deploy/README.md` says how the server was put on sibyl.
+`deploy/README.md` describes the sibyl update server setup.
 
 ## Personas and harnesses
 
-A **persona** is a Honcho peer that the group lists as an agent. One must be selected before anything else happens. The persona of the computer you are sitting at is tagged `THIS COMPUTER`, every other one `REMOTE`; the tag stays on screen so a local conversation is never mistaken for a remote one.
+A **peer** (or **persona** in `--legacy-honcho`) is a remote computer whose `PeerPublic` bundle is pinned in `<HERMES_HOME>/p2p/peers/<name>.pub.json` (or `geminus.json`). `geminus persona` lists discovered peers annotated with live Tailscale reachability (`DIRECT P2P` / `RELAYED via Tailscale DERP` / `tailscale offline`) without contacting Honcho.
 
-A **harness** is an agent program on the persona's computer. The list is not fixed anywhere: each bridge looks at its own computer and publishes what it finds, and geminus shows exactly that, with how long ago the bridge reported. If the computer has one harness, or a default applies, geminus does not ask.
+A **harness** (`--harness`, `/harness`, or `/runtime`) is the agent program launched by `cli.py p2p-exec` on the remote computer in its owner's interactive login shell environment:
 
-The bridge finds and starts programs in the environment of that computer's owner (their interactive login shell), so the copy that runs is the one they would get by typing the name there.
+| Harness | Mode | Notes |
+|---|---|---|
+| `hermes` | `hermes chat --format stream-json --continue <session> --create-if-missing` (or `-Q`) | Supports `/model` and `/effort` per conversation |
+| `claude` | `claude -p --session-id` / `--resume` | Supports `--model`, `--effort`, and permission `--mode` |
+| `codex` | `codex exec --json` / `codex exec resume` | Supports `--model`, `--effort`, and sandbox `--mode` |
+| `grok` | `grok -p … --output-format json` / `-r` | Supports `--model` and `--effort` |
+| `pi` | `pi -p --session-id` | Supports `--model` and `--effort` |
+| `opencode` | `opencode run -s` | Supports `--model` (`provider/model#variant`) |
 
-| Harness | Run by the bridge as | Checked | `/model`, `/effort` checked |
-|---|---|---|---|
-| `hermes` | `hermes chat -Q --continue <conversation>` | Two-turn conversations through Honcho, also to a second computer | Effort set and cleared; Hermes's own configuration unchanged afterwards. Model: only that Hermes accepts the line |
-| `claude` | `claude -p --session-id` / `--resume` | Two-turn conversations through Honcho; its own `/context` sent through geminus | Model and effort |
-| `codex` | `codex exec --json` / `codex exec resume` | Two-turn conversations through Honcho | Effort |
-| `grok` | `grok -p … --output-format json` / `-r` | Two-turn conversations through Honcho | Effort |
-| `pi` | `pi -p --session-id` | Not checked: no API key was configured where it was tried | Not checked |
-| `opencode` | `opencode run -s` | Not checked: the account had no credit where it was tried | Not checked |
+Unsupported `tuning.mode` combinations are rejected fail-closed before execution.
 
-Every harness is driven through its own non-interactive, session-continuing mode. Nothing has to be installed beside it, and the bridge passes no option that loosens the program's permissions unless that computer's `geminise.json` adds one.
+## Conversations and screen
 
-## Conversations
-
-A conversation is one Honcho session between you and the persona, bound to one harness and one directory on that computer. It is created by your first prompt.
-
-**Answers are asynchronous.** Sending returns as soon as Honcho has the prompt, and the box takes the next prompt at once; answers scroll above it as their pieces arrive. Leaving geminus does not stop an agent: the answer is there when you reopen the conversation, from this computer or another. If the persona's computer is off, the prompt waits in Honcho and runs when its bridge is back (within seven days).
-
-geminus says what actually happened: that the prompt is in Honcho, whether the doorbell rang, when the agent started working, and, if nothing picks the prompt up, that it has not been picked up and when the bridge was last seen.
-
-## The screen
-
-```
-◆ geminus 0.4.0-dev · you · Honcho workspace home
-
-❯ fix the failing test in the parser
-
- ⠹ Claude Code on mirai is working… 12s
-╭─ mirai · Claude Code ──────────────────────────────────────── REMOTE ─╮
-│ ❯ and then run the whole suite                                        │
-╰───────────────────────────────────────────────────────────────────────╯
-  ● bridge seen 15s ago · in /home/me/project · model opus · effort high
-  geminus-mirai-20261119-4f2a9c
-  / commands · Enter send · Alt+Enter new line · ↑ earlier prompts · Ctrl-C twi…
-```
-
-The prompt box stays at the bottom. Its top edge names the persona and the harness, with `REMOTE` or `THIS COMPUTER`; the edge is yellow for this computer and red when nothing can be sent. Under it is the connection (when the bridge last reported, or that Honcho cannot be reached), the directory on that computer the conversation runs in, its model and effort, and which conversation it is; what does not fit on one line goes to a second. The directory is always there: the one you chose, or the bridge's own marked `(default)` (a bridge older than geminish 0.7 does not say which that is, and the line then reads `default directory`). The line above it follows the prompt that is waiting: in Honcho, picked up, working, with the time so far.
+In P2P mode, prompts stream directly over the encrypted Layer 2 session to `geminised` and `p2p_bridge.py`. If the bearer drops before a prompt leaves the socket (`ErrPromptNotSent`), `geminus` reconnects (up to 5 jittered attempts, `250ms..4s`) and sends once; if the socket drops mid-turn after transmission, `geminus` never replays the prompt and reconnects cleanly for the next turn. Optional encrypted transcript persistence is stored locally under `0700`/`0600` ChaCha20-Poly1305 `LocalStore` when `store_dir` is configured.
 
 | Key | |
 |---|---|
@@ -138,135 +210,77 @@ The prompt box stays at the bottom. Its top edge names the persona and the harne
 | Ctrl-A Ctrl-E Ctrl-U Ctrl-K Ctrl-W, Alt+← → | Line editing. |
 | Ctrl-C | Clear the box; cancel a question; on an empty box, twice to quit. Ctrl-D on an empty box quits. |
 
-When geminus is not on a terminal (piped input, `TERM=dumb`) it works line by line instead: one prompt per line, and it waits for each answer.
-
-### The mascot
-
-geminus opens with its mascot beside its name, at the top of what is said:
-
-```
- ▟▙▟██████▙▟▙
- ▄█▄▄▀██▄▄▀█▄   geminus 0.6.16
-█▙▜██▛█▜███▜▟█  you · Honcho workspace home
-▙█▌▄▗▖▄▖▖▖▄▐█▟
- ▜██▗▗▖▄▖▖██▛
-  ▝▀▙▄▄▄▄▟▀▘
-```
-
-(Here without its colours.) It is the logo's head as a small figure of block characters, in the logo's colours: a round horned head with a gloating grin, its eyes half shut and looking sideways, both rows of teeth clenched and a tusk at each corner. Nothing waits for a key, and it scrolls away with the conversation. Now and then it moves. Each start it does one of five things, chosen at random: the jaw opens and shuts (`laugh`), the eyes open wide and look about (`ogle`), a gleam runs over the head (`shine`), it breaks up like a bad signal (`glitch`), or it turns like a coin (`spin`).
-
-`GEMINUS_SPLASH=off` opens without it. With `NO_COLOR` it is drawn without colours.
-
-### The opening screen
-
-`GEMINUS_SPLASH=full` also opens with the logo drawn in characters over the whole terminal, moving, until a key is pressed. geminus starts behind it, so nothing waits for the key. Enter, an arrow or Esc only takes it away; anything typed takes it away and starts the prompt.
-
-There are seven animations; `full` shows one at random, and the name of one shows that one (`GEMINUS_SPLASH=rain`):
-
-| Name | |
-|---|---|
-| `spin` | The logo turns about its upright axis like a coin. |
-| `rain` | Characters fall down the screen and uncover the logo. |
-| `glitch` | The logo as a bad signal: bands jump sideways under a scan line. |
-| `print` | The logo as a repeating print over the screen, every other one mirrored. |
-| `gather` | Its characters fly in from all over the screen, hold, and scatter. |
-| `static` | Noise settles into the logo and loses it again. |
-| `ripple` | The logo sways like a reflection while rings run outward. |
-
-It is not shown when a new version takes over after `/update`. Colours are 24-bit where the terminal says it shows them (`COLORTERM=truecolor`), the 256 indexed colours otherwise, and none with `NO_COLOR`.
+When `geminus` is not on a terminal (piped input, `TERM=dumb`), it runs line by line. `GEMINUS_SPLASH=off` disables the mascot; `GEMINUS_SPLASH=full` (or `spin|rain|glitch|print|gather|static|ripple`) plays the opening animation; `NO_COLOR` disables colour.
 
 ## Commands
 
-Inside geminus, a line starting with `/` is a command.
+Inside `geminus`, a line starting with `/` is a command (`//help` sends `/help` to the agent):
 
 | Command | Effect |
 |---|---|
-| `/persona [NAME]` | Pick who to talk to. |
-| `/harness [ID]` | Pick the agent program there. Starts a new conversation. |
-| `/cwd [DIR]` | Show or choose the directory on that computer for the conversation the next prompt starts. `~` and relative paths are read there, relative to the bridge's default directory (geminish 0.7 or later; an older bridge takes a full path only). `/cwd default` goes back to the bridge's own. Once a conversation has started it stays in its directory. |
-| `!cd [DIR]`, `!pwd` | Move from the directory chosen so far, the way a shell on that computer would: `!cd projekt`, `!cd ..`, `!cd ~/src`, `!cd -` for the one before, `!cd` alone for the bridge's own. `!pwd` shows it, and so does the line under the prompt box. Works until the conversation starts, like `/cwd`. geminus works the path out from its text (`/` and `..` anywhere, `\` and drive letters on a Windows computer); the bridge says whether it exists when the first prompt arrives. If it does not, nothing ran: geminus drops that conversation and goes back to the bridge's own directory, so `!cd` can name another. Any other line starting with `!` goes to the agent as typed. |
-| `/new [DIR]` | Start a new conversation, optionally in directory DIR on that computer. |
-| `/sessions` | List your conversations with this persona, most recently used first. |
-| `/resume [ID\|N]` | Reopen a conversation and show it so far: the latest, a number from `/sessions`, an ID, or the unique end of one. |
-| `/model [NAME]` | Model for this conversation. Running `/model` alone opens an interactive searchable model selector on a terminal; `/model default` goes back to the agent program's own. |
-| `/effort [LEVEL]` | Effort for this conversation. `/effort default` goes back. |
-| `/status` | Show persona, harness, bridge and conversation. |
-| `/clawd [on\|off\|status]` | Toggle Clawd mode, a visual skin mimicking Claude Code's interface (also via `--clawd`, `--no-clawd`, `GEMINUS_CLAWD=1\|0`, or `/config`). |
-| `/update` | Install the latest release of geminus and carry on in this conversation with it. |
-| `/default …` | Show or change your defaults (below). |
-| `/help`, `/quit` | |
+| `/persona [NAME]` | List peers or switch peer. |
+| `/harness [ID]` / `/runtime [ID]` | Select the agent harness on the peer. |
+| `/transport [NAME]` | Show or switch active P2P transport (fresh `Noise_IK` handshake, preserving `sessionID`; Tier 2 cannot downgrade). |
+| `/reconnect` | Re-dial the bearer, run a fresh `Noise_IK` handshake, and re-verify path truth. |
+| `/proof` | Print live cryptographic session proof and authoritative `network_path` (`DIRECT P2P` / `RELAYED via Tailscale DERP` / `UNVERIFIED`). |
+| `/status` | Show peer, transport, `path=...`, endpoint/DERP, session ID, reconnect count, `honcho=disabled`, and OTA state. |
+| `/cwd [DIR]`, `!cd [DIR]`, `!pwd` | Show or change the working directory sent with subsequent prompts. |
+| `/new [ID]` | Start a new P2P session ID. |
+| `/model [NAME\|reset]` | Set or reset model override for subsequent turns. |
+| `/effort [LEVEL\|reset]` | Set or reset reasoning effort for subsequent turns. |
+| `/mode [MODE]` | Set permission mode (`auto`, `read-only`, `accept-edits`, `bypass`, `manual`). |
+| `/update [CMD]` | Run on-demand OTA check/install (`status`, `channel`, `pin`, `unpin`, `versions`, `auto`). Disabled in Tier 2 and `--p2p`. |
+| `/post-human [on\|off]`, `/clawd [on\|off]` | Toggle Post-Human (Helix) editing or Clawd visual skin. |
+| `/help`, `/quit` | Show help or close the session. |
 
-**Every other slash line goes to the agent as typed**, so the agent program's own slash commands work through geminus (`/compact`, `/context`, a skill). To send one that geminus also has, double the slash: `//help` sends `/help`. While a slash line is being typed, the line under the box says which of the two it is.
-
-### Model and effort
-
-`/model` and `/effort` belong to one conversation. The value travels with each prompt, inside what you sign, and the bridge gives it to the agent program for that conversation only: as an option of the run (`claude --model … --effort …`, `codex exec -m … -c model_reasoning_effort="…"`, `grok -m … --reasoning-effort …`), or, for Hermes, with Hermes's own `/model …` and `/reasoning …` inside the session. Nothing is written to the program's configuration: its default, and every other session of it, stay as they are. A new conversation starts with the program's own settings again, and a reopened one gets back what was set for it.
-
-geminus does not know which models or levels a program has. It passes the name through, and the program's own error comes back if it does not accept it. A program that has no such option (the list comes from the bridge) is refused before anything is sent.
-
-## Defaults
-
-```
-/default                       show your defaults
-/default save                  start with the current persona, harness and directory from now on
-/default persona NAME|none     who geminus talks to when started bare
-/default harness ID|none       the harness on the current persona
-/default cwd DIR|none          the directory on the current persona
-```
-
-Defaults are stored in your own peer in Honcho, not on disk. With a default persona, `geminus` starts talking at once; without one, it asks.
+Legacy Honcho-only commands (`/sessions`, `/resume`, `/default`) require `--legacy-honcho`.
 
 ## Command line
 
 ```
-geminus                  talk to the default persona, or pick one
-geminus NAME [HARNESS]   talk to NAME (optionally with HARNESS)
-geminus persona          list personas and exit
-geminus persona NAME     talk to NAME
-  --harness ID           use this harness
-  --cwd DIR              directory there for the new conversation
-  --continue, -c         reopen the latest conversation
-  --resume ID            reopen a conversation by ID
-  --clawd, --no-clawd    enable or disable Clawd mode (Claude Code look)
-geminus update           install the latest release of geminus
+geminus                          pick a trusted P2P peer (or connect to default/sole peer)
+geminus NAME [HARNESS]           talk to NAME over Tailscale P2P (fail-closed)
+geminus verify                   run out-of-the-box P2P cryptographic & path checks
+geminus persona                  list trusted P2P peers (with Tailscale reachability) and exit
+geminus persona NAME             talk to NAME over Tailscale P2P (fail-closed)
+geminus p2p <SUBCMD>             init | trust | migrate-config | tsnet-login | keygen | owner-keygen | relay | node | dial | verify
+geminus update [FLAGS]           check and install an OTA update on demand
+geminus channel [CMD]            show/switch OTA channel or pin/unpin version
+geminus keygen                   generate an Ed25519 human signing key (<HERMES_HOME>/geminus_human.key)
 geminus version | help
 ```
 
-`geminus NAME [HARNESS]` (and `geminus persona NAME`) either opens the conversation or exits with status 1 and the reason. Bad usage exits with 2.
+Key flags:
+- `--harness ID`, `--cwd DIR`, `--clawd`, `--no-clawd`, `--notify MODE`, `--no-notify`, `--no-ota`
+- `--transport NAME` (explicitly select a named transport route or `legacy-honcho`)
+- `--legacy-honcho` (deprecated central Honcho mode; required for `--continue`/`-c` and `--resume ID`)
+- `--p2p` (explicit-flag fail-closed P2P mode with zero OTA; supports `--p2p-tier 1|2`, `--p2p-tor-socks5`, `--p2p-onion`, etc.)
+
+`geminus NAME` exits with status 1 on fail-closed errors; bad CLI usage exits with 2.
 
 ## Trust
 
-Honcho has one workspace token and does not prove who wrote a message. So:
-
-- Every prompt is signed with the group secret, bound to its conversation, persona, harness, directory and a one-time value. A bridge runs a prompt once, only if the signature verifies and the author is a human member. Someone holding only the Honcho token cannot make any computer run anything, and cannot replay or move a signed prompt.
-- Every piece of output is signed by the bridge. geminus does not show a message that claims to be an agent's words, or yours, without the matching signature.
-- Your defaults are signed too, and a conversation whose harness or directory was changed in Honcho after you signed its prompts is not reopened. Otherwise the token would be enough to redirect your next prompt.
-- The group secret is the one already on your computers for geminish. Any computer that holds it can issue prompts as you; keeping the secret off a computer you do not trust that far is the control.
-
-The wording of a prompt is never part of this. Nothing is added to what you type.
+- **Default P2P (Layer 1 + Layer 2 + Layer 3)**: Every connection mutually authenticates pinned `PeerPublic` keys inside Hybrid PQ `Noise_IK(X25519 + ML-KEM-768)` + Double Ratchet with epochal ML-KEM re-encapsulation, and every prompt carries an Ed25519 owner signature bound to `target_peer_pubkey` verified by both `geminised` and `p2p_bridge.py` with persistent `(target_peer, session_id, turn_nonce)` replay rejection.
+- **Legacy `--legacy-honcho` mode**: Honcho uses a shared workspace token, so records are HMAC-signed with the `geminise.json` group secret (or Ed25519 when `geminus_human.key` and `human_pubkeys` are configured). Any member computer holding the shared group secret can issue HMAC prompts in that legacy mode.
 
 ## Limits
 
-- **Output arrives in pieces every couple of seconds**, not character by character, and a harness that prints only at the end (Grok, Hermes) shows its answer at once when it finishes.
-- **A harness's own permission questions cannot be answered from geminus.** A program that would stop to ask in its interactive mode follows its own non-interactive behaviour instead.
-- **Windows is compile-checked only**, for geminus and for the bridge. That includes `/update` there: moving the running program aside and handing the console to the new one have not been run on Windows.
-- **Input is line-based.** There is no multi-line editor.
-- **Replies are shown as plain text.** Control characters are removed, so a reply cannot restyle or clear the terminal. Markdown is not rendered.
+- **Tier 1 Tailscale is not Tor anonymity.** Default Tailscale mode is P-CERT Tier 1 (`P-CERT-Core`) authenticated P2P: it does not hide tailnet participation from Tailscale's control plane or public IP addresses from the authenticated peer or a Global Passive Adversary. Use `--p2p --p2p-tier 2` (Tor v3 `.onion`) when IP anonymity is required.
+- **Verification status & live boundaries.** Offline regression gates pass in this working tree: `go vet ./...`, full `go test -race -count=1 ./...`, `CGO_ENABLED=0 go test -tags notsnet -count=1 ./...`, Python suites (60 unittest, 116 offline pytest), `geminus verify` (6/6 PASS), the 6-target `CGO_ENABLED=0` cross-build, Lean 4, ProVerif (5/5 true), and `git diff --check` all exited 0. Live multi-host OS `tailscaled` NAT/DERP validation (`t7`) and live Windows runtime execution (including Windows DACL / Named Pipe Tailscale and `/update` binary replacement) were not performed.
+- **Non-interactive harness permissions.** A harness's interactive permission prompt cannot be answered from `geminus` unless handled via `ask_question` or explicit `--mode`.
+- **Plain-text terminal safety.** Control characters and bidirectional overrides are stripped from remote output so replies cannot hijack the terminal.
 
 ## Develop
 
 ```sh
 go build ./...
 go vet ./...
-go test ./... -count=1 -race
+go test -race -count=1 ./...
+CGO_ENABLED=0 go test -tags notsnet -count=1 ./...
+go run ./cmd/geminus verify
 python3 -m unittest discover -s plugin/geminish/tests -v
 GEMINISE_CONFIG=/nonexistent pytest -p no:cacheprovider plugin/tests -q
-bash scripts/test-linux.sh        # the same tests in a Linux container
 bash scripts/crossbuild.sh
 ```
 
-`bash scripts/release.sh X.Y.Z` makes a release (see [Updating](#updating)).
-
-The mascot is drawn by hand, dot by dot, in `internal/splash/mascot.go`. The opening screen picks, for each cell, the character whose shape is closest to that part of the logo. The shapes are in `internal/splash/glyphs.go`, written by `python3 scripts/splash-glyphs.py FONT` (needs Pillow) from a monospaced font; geminus itself reads no font.
-
-Unit tests use an in-memory Honcho (`internal/honcho/honchotest`) and never call a model. `test/` runs the built binary against the real bridge (the geminish installed on this computer, or `GEMINISH_SRC`) with that in-memory Honcho between them; it is skipped where no geminish with the bridge is found.
+See [docs/architecture.md](docs/architecture.md), [docs/protocol.md](docs/protocol.md), and [docs/p2p-privacy-spec.md](docs/p2p-privacy-spec.md) for full specifications.

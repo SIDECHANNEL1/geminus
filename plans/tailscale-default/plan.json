@@ -1,0 +1,423 @@
+{
+  "version": 1,
+  "intent": "implement",
+  "outcome": "Running `geminus PEER` (and `geminised node`) uses OS-managed system Tailscale (`mode=system`, TCP port 8653 bound strictly to the host's Tailscale interface IPs) as the zero-flag default P2P transport over Layer 2 Hybrid PQ Noise_IK (X25519 + ML-KEM-768) and Layer 3 target-bound Ed25519 authentication, with zero silent fallback to Sibyl relays, Honcho, Nostr, plaintext, or Mozilla Push, zero default background OTA polling to Sibyl, fail-fast `NeedsLogin` handling with auth-URL log redaction, and authoritative direct-vs-DERP path verification surfaced on connect, reconnect, `/status`, and `/proof`.",
+  "non_goals": [
+    "Providing Tor-level IP anonymity against the Tailscale control plane, direct peers, or a Global Passive Adversary (A6) in default Tailscale mode (Tier 2 Tor v3 `.onion` remains a separate explicit `--p2p --p2p-tier 2` mode).",
+    "Weakening, bypassing, or replacing Layer 2 Hybrid PQ Noise_IK + Double Ratchet + bucket padding (`internal/p2pcrypto`) or Layer 3 target-bound Ed25519 prompt/answer verification (`internal/p2pwire` and `plugin/geminish/p2p_bridge.py`).",
+    "Evading, tunnelling around, or disabling third-party network firewalls, MDM profiles, TLS inspection, or endpoint security controls.",
+    "Installing Tailscale, creating tailnet auth keys, changing host network settings, editing live `~/.hermes` configs, modifying tailnet ACLs, or publishing releases without explicit owner approval."
+  ],
+  "constraints": [
+    "Design target is cloned repository HEAD `23aeeab045ed215268003fc67dd79de2cac5af4c` (`refs/heads/main`).",
+    "Preserve all P-CERT v1 cryptographic and privacy invariants (IF-1 through IF-10): zero shared group keys in P2P, Hybrid PQ Noise_IK (`X25519` + `ML-KEM-768`), 1-RTT PCS Double Ratchet, strict `{256, 1024, 4096, k*4096}` bucket padding without outer cover flags, canonical Ed25519 owner prompt signatures bound to `target_peer_pubkey`, persistent replay rejection, and `0600`/`0700` (or Windows owner-only DACL) at-rest key/store permissions.",
+    "Never present a Tailscale DERP-relayed, peer-relayed, or unverified connection path as direct P2P; direct infeasibility and DERP region must be explicitly reported and re-evaluated after reconnects and mid-session network changes.",
+    "Never silently fall back from `geminus PEER` to Sibyl WSS relays (`relay`/`relay2`), Honcho, Nostr, plaintext, or third-party push, and never silently honour legacy `default_transport: \"relay\"` or flat `relay` fields on normal `geminus PEER` invocations; Tier 2 (`tier: 2` / `.onion`) peers must never be downgraded to Tier 1 Tailscale.",
+    "Eliminate `NeedsLogin` infinite spins and log floods: daemon and client startups must fail fast when Tailscale is missing, stopped, unauthenticated, or expired, and must redact all `https://login.tailscale.com/...` URLs and `tskey-` secrets from logs and error streams.",
+    "Keep `CGO_ENABLED=0` cross-compilation working across `darwin`, `linux`, and `windows` (`amd64` and `arm64`), and keep `-tags notsnet` builds compiling cleanly without `tailscale.com/tsnet`.",
+    "Before installing Tailscale, logging into a tailnet, minting auth keys, editing tailnet ACLs, mutating live `~/.hermes` files, or pushing/releasing externally, stop and obtain explicit owner approval."
+  ],
+  "evidence": [
+    "internal/p2p/tailscale_bearer.go:resolveTailscaleMode",
+    "internal/p2p/tailscale_bearer.go:tailscaleDriver",
+    "internal/p2p/tailscale_tsnet.go:tsnetUserLogf",
+    "internal/p2p/tailscale_tsnet.go:listenTailscaleTSNet",
+    "internal/p2p/tailscale_tsnet.go:acquireTSNetStateDir",
+    "internal/p2p/tailscale_tsnet_stub.go:tsnetAvailable",
+    "internal/p2p/self_verify.go:SessionProof",
+    "internal/p2p/cli.go:runCLINode",
+    "internal/chat/p2p_default.go:newDefaultP2POTA",
+    "internal/chat/p2p_default.go:runDefaultP2PSession",
+    "internal/chat/p2p_transport.go:resolvePeerTransports",
+    "internal/chat/p2p_reconnect.go:p2pConnector",
+    "internal/chat/p2p_reconnect_test.go:TestReconnectDialTimeoutForTSNet",
+    "internal/chat/peer_router.go:discoverUnifiedPeers",
+    "internal/chat/peer_router.go:runUnifiedSession",
+    "internal/chat/p2p_session.go:runP2PLoop",
+    "internal/chat/p2p_rich.go:runP2PLiveLoop",
+    "internal/profile/local_config.go:ResolveP2PPeerIn",
+    "internal/profile/local_config.go:ListP2PPeers",
+    "internal/profile/transport_config.go:DefaultTransportName",
+    "docs/p2p-privacy-spec.md",
+    "docs/p2p-certification-contract.md"
+  ],
+  "questions": [
+    {
+      "id": "Q1-owner-live-tailscale-approval",
+      "question": "Approve live multi-host setup and verification actions before running t7: (1) installing/starting OS Tailscale (`tailscaled` / Tailscale.app) on participating hosts where absent, (2) interactive owner login (`tailscale up`) or owner-minted tagged auth key enrollment into the owner's tailnet, (3) applying least-privilege tailnet ACL/tag rules (`autogroup:owner` -> `tag:geminus-node:8653`), (4) backing up and migrating live `~/.hermes/geminus.json` and stopping the stuck `tsnet` daemon process, and (5) executing live two-host direct-UDP and simulated UDP-blocked DERP-fallback verification on owner-authorized networks.",
+      "blocks": [
+        "t7"
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "t1",
+      "title": "System-default Tailscale Layer 1 driver, LocalAPI peer resolver, bind guard, and path-truth inspector",
+      "context": "In `internal/p2p/tailscale_bearer.go` at HEAD `23aeeab045ed215268003fc67dd79de2cac5af4c`, `resolveTailscaleMode` defaults an empty `spec.Mode` to `\"tsnet\"`, `Validate` requires an explicit `host:port` in `spec.Addr`, `Listen` in `mode=system` calls `net.Listen(\"tcp\", spec.Addr)` without restricting wildcard/LAN binds to the host's Tailscale interface IPs, and neither `tailscaleDriver` nor `SessionProof` (`internal/p2p/self_verify.go`) inspects Tailscale's LocalAPI to resolve peer names to Tailscale IPs or distinguish direct UDP WireGuard endpoints from Tailscale DERP relays.",
+      "expected_behavior": "1. `resolveTailscaleMode` defaults empty `spec.Mode` to `\"system\"`, with `DefaultTailscalePort = 8653`. 2. Introduce a mockable `TailscaleInspector` interface in `internal/p2p/tailscale_path.go` with a `!notsnet` implementation (`internal/p2p/tailscale_inspector.go`, using `tailscale.com/client/local` `&local.Client{}` for `system` and `srv.LocalClient()` for `tsnet`) and a zero-dependency `notsnet` implementation (`internal/p2p/tailscale_inspector_notsnet.go`, parsing `tailscale status --json` and `tailscale ping --c=1 --timeout=2s`, degrading to `PathUnknown` if unavailable). 3. On `Dial` in `mode=system`: allow explicit loopback IP literals (`127.0.0.1:<port>`, `[::1]:<port>`) without requiring `tailscaled` (reporting `PathUnknown` unless an inspector fake is injected); for peer names (via `spec.Hostname` or non-IP host in `spec.Addr`, defaulting port to `8653`) or Tailscale IP literals (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), preflight `tailscaled` readiness (failing fast with `ErrTailscaleUnavailable`, `ErrTailscaleNotLoggedIn`, `ErrTailscaleKeyExpired`, or `ErrTailscalePeerOffline`), resolve peer deterministically (explicit node override -> unique MagicDNS short label -> unique `HostName`, failing closed on ambiguous hostnames), and dial the resolved Tailscale IP literal with `15s` TCP keepalive so zero external DNS queries are emitted. 4. On `Listen` in `mode=system`: reject `0.0.0.0`, `::`, and non-Tailscale LAN/WAN IPs; when `spec.Addr` is empty or port-only (`:8653`), query `LocalBindIPs` from `TailscaleInspector` and bind strictly to the host's Tailscale IPv4/IPv6 literal(s) on port `8653` (while still permitting explicit `127.0.0.1:<port>` / `[::1]:<port>` for local loopback tests). 5. Implement `InspectPeerPath` and `PathReporter` on Tailscale `FrameConn`s: classify strictly into `PathDirect` (only when LocalAPI/Disco confirms non-empty direct UDP `Endpoint`/`CurAddr` and empty `PeerRelay`), `PathDERP` (when `DERPRegionID != 0`, `CurAddr == \"\"` with `Relay != \"\"`, or `PeerRelay != \"\"`, recording region code/ID, latency, and `InfeasibleReason`), or `PathUnknown` (`UNVERIFIED`), using `Status` plus a bounded `<=1.5s` `PingDisco` probe on initial connect/reconnect when `CurAddr == \"\"`. Enforce optional `spec.Extra[\"require_direct\"] == \"true\"` fail-closed when `Kind != PathDirect`. 6. Extend `SessionProof` (`internal/p2p/self_verify.go`) with live path truth (`DIRECT P2P`, `RELAYED via Tailscale DERP`, or `UNVERIFIED`) so relayed or unverified sessions are never labelled direct.",
+      "status": "done",
+      "depends_on": [],
+      "allowed_paths": [
+        "internal/p2p/tailscale_bearer.go",
+        "internal/p2p/tailscale_path.go",
+        "internal/p2p/tailscale_inspector.go",
+        "internal/p2p/tailscale_inspector_notsnet.go",
+        "internal/p2p/self_verify.go",
+        "internal/p2p/tailscale_bearer_test.go",
+        "internal/p2p/tailscale_path_test.go"
+      ],
+      "forbidden_paths": [
+        "internal/p2pcrypto/",
+        "internal/p2pwire/",
+        "plugin/",
+        "verification/pcert/lean/",
+        "verification/pcert/proverif/"
+      ],
+      "acceptance": [
+        "Empty `TransportSpec.Mode` for driver `tailscale` resolves to `system` and defaults missing port to `8653`.",
+        "Peer resolution maps a `geminus` peer name to its Tailscale IP literal via MagicDNS short label or unique `HostName`, dials by IP literal with zero DNS lookups, and fails closed immediately on `NeedsLogin`, stopped daemon, expired key, offline peer, or ambiguous duplicate `HostName`.",
+        "`tailscaleDriver.Listen` in `system` mode binds only to verified Tailscale interface IPs (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) or explicit loopback literals (`127.0.0.1` / `::1`), rejecting `0.0.0.0:8653`, `[::]:8653`, and LAN/WAN bind addresses with `ErrInvalidTransport`.",
+        "`InspectPeerPath` and `SessionProof` report `PathDirect` strictly when a direct UDP endpoint is verified, report `PathDERP` with DERP region code/ID and `InfeasibleReason` on DERP or `PeerRelay` paths, report `PathUnknown` when LocalAPI cannot verify, and reject non-direct paths fail-closed when `require_direct=true`.",
+        "Both standard (`!notsnet`) and `-tags notsnet` builds compile and pass all `internal/p2p` tests."
+      ],
+      "verification": [
+        {
+          "method": "go test -race -count=1 -v ./internal/p2p -run 'TestTailscale'",
+          "expected": "Existing `internal/p2p/tailscale_bearer_test.go` and task-created `internal/p2p/tailscale_path_test.go` execute and pass (>0 tests run), covering direct, DERP, peer-relay, unknown, offline, expired, NeedsLogin, ambiguous-host, require_direct, and wildcard-bind rejection cases."
+        },
+        {
+          "method": "CGO_ENABLED=0 go test -tags notsnet -count=1 -v ./internal/p2p -run 'TestTailscale'",
+          "expected": "`notsnet` build compiles without `tailscale.com/tsnet` and passes all system-mode and path-classification tests."
+        }
+      ],
+      "stop_conditions": [
+        "Stop if any change would require modifying `internal/p2pcrypto/` or `internal/p2pwire/`.",
+        "Do not invoke or depend on a live host `tailscaled` daemon in unit tests; inject fake `TailscaleInspector` implementations.",
+        "Stop if unrelated concurrent edits exist in `internal/p2p/tailscale_bearer.go` or `internal/p2p/self_verify.go`."
+      ],
+      "owner": "implementation",
+      "completion_evidence": [
+        "go test -race -count=1 -v ./internal/p2p -run TestTailscale: PASS (10 top-level / 39 RUN)",
+        "CGO_ENABLED=0 go test -tags notsnet -count=1 -v ./internal/p2p -run TestTailscale: PASS (10 top-level / 39 RUN)",
+        "go vet ./internal/p2p: clean; changed files limited to t1 allowed paths (SessionProof path helpers added in new self_verify.go because actual SessionProof lives in proof.go, outside t1 scope)",
+        "Full internal/p2p suite has one remaining t2-scope legacy test update: multi_listen_test.go tsnet default-mode case must set Mode=tsnet"
+      ]
+    },
+    {
+      "id": "t2",
+      "title": "Harden opt-in tsnet backend: NeedsLogin fail-fast, auth-URL log redaction, and single host state dir",
+      "context": "In `internal/p2p/tailscale_tsnet.go`, `listenTailscaleTSNet` and `dialTailscaleTSNet` call `srv.Up(ctx)` with the caller's unbounded context and route `srv.UserLogf` directly to `tsnetUserLogf` (`os.Stderr`). On a live host without Tailscale state or `TS_AUTHKEY`, `geminus p2p node --listen tailscale:mode=tsnet,addr=:0` spun in `NeedsLogin` for days, writing repeated `https://login.tailscale.com/a/...` URLs to a multi-megabyte log file (both a disk-flood defect and a node-hijack secret leak). In addition, per-peer `state_dir` settings caused lock conflicts and multi-instance churn.",
+      "expected_behavior": "1. Replace unbounded `srv.Up(ctx)` in non-interactive `dialTailscaleTSNet` and `listenTailscaleTSNet` with bounded startup inspection (`tsnetStartupTimeout = 15s` default, configurable for tests): start `srv`, query `srv.LocalClient().StatusWithoutPeers`, and if `BackendState == \"NeedsLogin\"` or `\"NeedsMachineAuth\"` when `AuthKey == \"\"` (or if key is expired), immediately close `srv`, release the directory lock, and return `ErrTailscaleNeedsLogin` with guidance to use default `mode=system` or run interactive `geminus p2p tsnet-login`. 2. Harden `tsnetUserLogf`: redact every `https://` / `http://` URL (including `login.tailscale.com`) and any `tskey-` token before passing to `os.Stderr` or any `SetTSNetUserLogSink` callback, deduplicate identical messages, and enforce a strict per-window line cap (at most 5 distinct lines per minute) so `tsnet` callbacks can never flood logs or persist claimable auth URLs. 3. Consolidate default `tsnet` state location to one host-level directory `<HERMES_HOME>/p2p/tsnet/host` (`0700` dir, `0600` files/lock, falling back to `os.UserConfigDir()/geminus/tsnet/host` only if `HERMES_HOME` cannot be resolved) with a single host-derived default node name (`geminus-<sanitized-os-hostname>`) reused across all peers in `defaultTSNetClientPool`, and wire `tsnetFrameConn` into `t1`'s `PathReporter` via `srv.LocalClient()`. 4. Update `internal/p2p/tailscale_tsnet_test.go` (replacing the old tests that asserted raw `https://login.tailscale.com/a/...` URLs appeared unredacted on stderr) with regression tests proving URL/token redaction, log-flood bounding, and immediate `NeedsLogin` fail-fast.",
+      "status": "done",
+      "depends_on": [
+        "t1"
+      ],
+      "allowed_paths": [
+        "internal/p2p/tailscale_tsnet.go",
+        "internal/p2p/tailscale_tsnet_stub.go",
+        "internal/p2p/tailscale_tsnet_test.go",
+        "internal/p2p/multi_listen.go",
+        "internal/p2p/multi_listen_test.go"
+      ],
+      "forbidden_paths": [
+        "internal/p2pcrypto/",
+        "internal/p2pwire/",
+        "plugin/",
+        "verification/pcert/lean/",
+        "verification/pcert/proverif/"
+      ],
+      "acceptance": [
+        "When `mode=tsnet` reaches `NeedsLogin` or `NeedsMachineAuth` without an auth key, `dialTailscaleTSNet` and `listenTailscaleTSNet` fail closed within the startup bound, close the `tsnet.Server`, and release `.geminus-tsnet.lock`.",
+        "Feeding 10,000 `UserLogf` lines containing `https://login.tailscale.com/a/...` and `tskey-auth-...` emits zero unredacted URLs or `tskey-` substrings to `os.Stderr` or custom log sinks and writes at most 5 bounded lines.",
+        "Default `tsnet` state directory resolves to a single `0700` host-wide directory rather than per-peer directories, and `CloseTSNetClients()` cleanly shuts down the pooled instance and releases locks.",
+        "`go test -race` and `-tags notsnet` both pass across `internal/p2p`."
+      ],
+      "verification": [
+        {
+          "method": "go test -race -count=1 -v ./internal/p2p -run 'TestTSNet|TestNewTailscaleServer|TestSetTSNetUserLogSink|TestListenTailscaleTSNet'",
+          "expected": "Updated and new tests in `internal/p2p/tailscale_tsnet_test.go` execute and pass, verifying NeedsLogin fail-fast, 0 leaked `login.tailscale.com` URLs or `tskey-` tokens under 10,000-line flood, and lock cleanup."
+        },
+        {
+          "method": "CGO_ENABLED=0 go test -tags notsnet -count=1 ./internal/p2p",
+          "expected": "Stub build in `internal/p2p/tailscale_tsnet_stub.go` compiles and passes."
+        }
+      ],
+      "stop_conditions": [
+        "Never connect to `controlplane.tailscale.com` or mint real auth keys during tests.",
+        "Stop if `tsnet.Server` cleanup leaks open file locks across failed startups."
+      ],
+      "owner": "implementation",
+      "completion_evidence": [
+        "go test -race -count=1 ./internal/p2p: PASS ok 33.028s (101 top-level PASS); parent re-run PASS ok 30.778s",
+        "CGO_ENABLED=0 go test -tags notsnet -count=1 ./internal/p2p: PASS ok 19.101s; parent re-run PASS ok 18.450s",
+        "go vet ./internal/p2p clean; go test -race -count=1 ./internal/profile PASS 1.344s",
+        "Baseline sha256 manifest diff: only 4 files changed, all within t2 allowed paths (tailscale_tsnet.go, tailscale_tsnet_test.go, multi_listen.go, multi_listen_test.go); t1/t3/plan files byte-identical",
+        "NeedsLogin fail-fast with bounded startup, URL/tskey log redaction + 5 lines/min cap + dedupe, single host tsnet state dir, PathReporter wiring, and multi_listen_test tsnet mode update implemented"
+      ]
+    },
+    {
+      "id": "t3",
+      "title": "Identity-only P2P peer discovery, Tailscale-default route synthesis, and safe config migration in internal/profile",
+      "context": "In `internal/profile/local_config.go` and `internal/profile/transport_config.go`, `ListP2PPeers` only discovers `geminus.json` `p2p.peers` and `p2p/routes/*.json` (ignoring `<HERMES_HOME>/p2p/peers/<peer>.pub.json`), `ResolveP2PPeerIn` leaves `Identity` empty unless `geminus.json` sets it, `loadRouteFile` rejects route files without `udp`/`relay`/`hop1`/`onion`, and `DefaultTransportName` honours legacy `default_transport: \"relay\"` and flat `relay` fields\u2014which would silently route existing installations through the deprecated Sibyl relay instead of Tailscale.",
+      "expected_behavior": "1. Discover peers automatically from `<HERMES_HOME>/p2p/peers/<name>.pub.json` in `ListP2PPeers(home)` and `ResolveP2PPeerIn(name, home)` alongside `geminus.json` `p2p.peers` and `p2p/routes/<name>.json`. 2. Default local client keys when unset in `geminus.json`: `Identity` defaults to `<HERMES_HOME>/p2p/identity.key` when present; `OwnerKey` continues defaulting to `<HERMES_HOME>/geminus_human.key` (or `<HERMES_HOME>/p2p/owner.key` if `geminus_human.key` is absent); `PeerPub` defaults to `<HERMES_HOME>/p2p/peers/<name>.pub.json`. Add optional minimal `LocalP2PConfig` fields `TailscaleMode` (`\"system\"` default, `\"tsnet\"` opt-in), `RequireDirect` (`bool`, default `false`), and `AutoUpdateCheck` (`*bool`, default `false` for P2P), plus optional per-peer `TailscaleNode` override when a peer's Tailscale hostname differs from its `geminus` peer name. 3. Make Tailscale (`driver: \"tailscale\"`, `mode: \"system\"`, `hostname: <TailscaleNode or peerName>`, `addr: \"<TailscaleNode or peerName>:8653\"`) the synthesised default transport for every Tier 1 peer: normal default resolution (`ResolveDefaultTransport`) ignores legacy `default_transport: \"relay\" | \"relay2\" | \"nostr\" | \"udp\"`, flat `relay`/`hop1`/`hop2`/`udp` fields, and legacy per-peer `transports.tailscale` `mode: \"tsnet\"` entries (returning a boolean/warning flag `IgnoredLegacyTransport` so the CLI can notify the user without silently dialing the old Sibyl relay). 4. Preserve Tier 2 (`tier == 2` or `onion != \"\"` or `default_transport == \"tor\"`) strictly on `tor` (`ModeP2PPrivacyTier2`) so high-anonymity peers never downgrade to Tailscale. Keep named `ResolveTransport(explicitName)` functional when the user explicitly requests `--transport <name>` or `/transport <name>`. 5. Add `PlanConfigMigration(cfg, home)` / `MigrateLocalConfig` helper in `internal/profile` that strips deprecated `relay`, `hop1`, `hop2`, `slot_in`, `slot_out`, `default_transport: \"relay\"`, and per-peer `tsnet` `state_dir`/`addr` boilerplate into minimal identity-only config while preserving Tier 2 Tor peers and creating a `0600` `.bak` backup when applied.",
+      "status": "done",
+      "depends_on": [],
+      "allowed_paths": [
+        "internal/profile/local_config.go",
+        "internal/profile/transport_config.go",
+        "internal/profile/transport_config_test.go",
+        "internal/profile/local_config_migration_test.go"
+      ],
+      "forbidden_paths": [
+        "internal/p2pcrypto/",
+        "internal/p2pwire/",
+        "internal/p2p/",
+        "plugin/",
+        "verification/pcert/lean/",
+        "verification/pcert/proverif/"
+      ],
+      "acceptance": [
+        "A host with only `<HERMES_HOME>/p2p/identity.key`, `<HERMES_HOME>/geminus_human.key`, and `<HERMES_HOME>/p2p/peers/mirai.pub.json` (and no `geminus.json` or `p2p/routes/mirai.json`) lists `mirai` in `ListP2PPeers` and resolves `mirai` to `tailscale` (`mode=system`, target `mirai:8653`) with zero transport config.",
+        "An existing `geminus.json` containing `default_transport: \"relay\"`, `relay: \"wss://...\"`, and a stale `transports.tailscale` (`mode: \"tsnet\"`, `state_dir: ...`) resolves its default transport to `tailscale` (`mode=system`, `<peer>:8653`), sets `IgnoredLegacyTransport`, and never selects `relay` unless `ResolveTransport(\"relay\")` is explicitly requested.",
+        "A peer configured with `tier: 2` or `onion` continues to resolve exclusively to `tor` (`Tier: 2`) and is never rewritten to Tailscale by migration.",
+        "Config migration dry-run and apply preserve `0600` permissions, preserve UI preferences (`clawd`, `post_human`, `channel`, `pinned_version`), and strip deprecated relay/per-peer-tsnet fields deterministically."
+      ],
+      "verification": [
+        {
+          "method": "go test -race -count=1 -v ./internal/profile",
+          "expected": "Updated `internal/profile/transport_config_test.go` and task-created `internal/profile/local_config_migration_test.go` execute and pass, verifying zero-config `<peer>.pub.json` discovery, legacy-relay non-selection, Tier 2 preservation, and `0600` migration."
+        }
+      ],
+      "stop_conditions": [
+        "Keep `internal/profile` free of imports from `internal/p2p` or `tailscale.com`.",
+        "Never mutate real files under the user's `~/.hermes`; all tests must use `t.TempDir()`.",
+        "Never downgrade a `tier: 2` / `.onion` peer configuration to Tailscale."
+      ],
+      "owner": "implementation",
+      "completion_evidence": [
+        "go test -race -count=1 -v ./internal/profile: PASS (32 PASS lines)",
+        "go test -race -count=1 ./internal/chat ./internal/p2p: PASS (on t3 workspace base)",
+        "Parent re-test go test -race -count=1 ./internal/profile: PASS (1.283s); changed files limited to t3 allowed paths; no internal/p2p or tailscale.com imports"
+      ]
+    },
+    {
+      "id": "t4",
+      "title": "Route geminus PEER fail-closed over Tailscale, surface live path truth, recheck on reconnect, and disable background OTA",
+      "context": "In `internal/chat/peer_router.go`, `runUnifiedSession` silently falls back to `runHonchoSession` whenever a named peer lacks an explicit P2P route, and `discoverUnifiedPeers` contacts Honcho over HTTPS (`includeHoncho=true`) during bare `geminus`, `geminus persona`, and `/persona`. In `internal/chat/p2p_default.go`, `newDefaultP2POTA` polls `https://sibyl.haunted.fail/geminus/updates` on session startup and periodic idle ticks unless `--no-ota` is passed, leaking IP/version/group-secret timing metadata to Cloudflare and Sibyl. In `internal/chat/p2p_reconnect.go`, `isTSNetConfig` treats `Mode == \"\"` as `tsnet` (tested in `TestReconnectDialTimeoutForTSNet`), retries permanent auth errors, and does not re-evaluate direct-vs-DERP path changes across reconnects or network shifts.",
+      "expected_behavior": "1. Fail-closed Tailscale-default routing in `internal/chat/peer_router.go` and `internal/chat/p2p_default.go`: normal `geminus PEER`, bare `geminus`, `geminus persona`, and `/persona` do NOT contact Honcho (`includeHoncho=false`) and NEVER fall back to Honcho, Sibyl relay, Nostr, or push unless `--legacy-honcho` (or `geminus.json` `transport: \"legacy-honcho\"`) or `--transport <name>` is explicitly passed. When `PEER` has no `<HERMES_HOME>/p2p/peers/<PEER>.pub.json` (or `p2p.peers.<PEER>`), or local `identity.key` / `geminus_human.key` is missing, fail closed (exit 1) with actionable `geminus p2p init` / `geminus p2p trust <PEER> <pub.json>` instructions. Enrich `geminus persona` and picker descriptions with local Tailscale peer reachability/path summary when available. 2. Background OTA metadata minimisation: in `runDefaultP2PSession`, disable automatic startup and ticker OTA checks to Sibyl by default unless `cfg.P2P != nil && cfg.P2P.AutoUpdateCheck != nil && *cfg.P2P.AutoUpdateCheck` is explicitly enabled; keep explicit user-invoked `/update` (in Tier 1 when `--no-ota` is not set) and CLI `geminus update` working on demand. 3. Reconnect & path re-evaluation in `internal/chat/p2p_reconnect.go`: update `isTSNetConfig` so `Mode == \"\"` matches `system` default (and update `TestReconnectDialTimeoutForTSNet`); expand transient backoff to 5 jittered attempts (`250ms..4s`) while aborting immediately without retry on non-transient errors (`ErrTailscaleUnavailable`, `ErrTailscaleNotLoggedIn`, `ErrTailscaleNeedsLogin`, `ErrTailscaleKeyExpired`, `ErrPeerUnauthorized`); preserve `ErrPromptNotSent` vs mid-turn drop no-replay semantics; re-evaluate `TailscalePathReport` immediately after `Dial`/`Reconnect` and passively on the 30s stream keepalive tick, emitting a user-visible status notification whenever path changes (`direct <-> derp-relay`) and closing fail-closed if `require_direct` is violated. 4. Surface honest path truth in `p2p_session.go`, `p2p_rich.go`, `p2p_tui_commands.go`, and `geminus verify`: show `DIRECT P2P (<ip:port>, <rtt>)` vs prominent warning `\u26a0 RELAYED via Tailscale DERP (<region>) \u2014 direct UDP P2P infeasible` vs `UNVERIFIED` in connect banners, TUI subtitle, `/status` (`path=...`), and `/proof`.",
+      "status": "done",
+      "depends_on": [
+        "t1",
+        "t2",
+        "t3"
+      ],
+      "allowed_paths": [
+        "internal/chat/chat.go",
+        "internal/chat/args.go",
+        "internal/chat/peer_router.go",
+        "internal/chat/p2p_default.go",
+        "internal/chat/p2p_transport.go",
+        "internal/chat/p2p_reconnect.go",
+        "internal/chat/p2p_session.go",
+        "internal/chat/p2p_rich.go",
+        "internal/chat/p2p_tui_commands.go",
+        "internal/chat/peer_router_test.go",
+        "internal/chat/p2p_transport_test.go",
+        "internal/chat/p2p_reconnect_test.go",
+        "internal/chat/p2p_tailscale_default_test.go"
+      ],
+      "forbidden_paths": [
+        "internal/p2pcrypto/",
+        "internal/p2pwire/",
+        "plugin/",
+        "verification/pcert/lean/",
+        "verification/pcert/proverif/"
+      ],
+      "acceptance": [
+        "`geminus mirai` with identity-only files (`identity.key`, `geminus_human.key`, `p2p/peers/mirai.pub.json`) connects over Tailscale `system` mode with zero P2P CLI flags and zero per-peer transport JSON.",
+        "When `honcho.json`, a mock Honcho server, a mock Sibyl WSS relay (`default_transport: \"relay\"` in legacy `geminus.json`), and a mock OTA server (`GEMINUS_UPDATES_URL`) are all present, running `geminus mirai` and `geminus unknown-peer` makes zero HTTP/WS requests to Honcho, zero WS requests to the legacy Sibyl relay, and zero background HTTP requests to the OTA server.",
+        "`--legacy-honcho` and explicit `--transport <name>` continue to work only when explicitly passed on the command line.",
+        "Connect banner, TUI status, `/status`, and `/proof` accurately display `direct` (with endpoint and RTT) vs `RELAYED via Tailscale DERP` (with DERP region and direct-infeasible notice) vs `UNVERIFIED`, and emit a live transition notice when path changes across reconnect or keepalive checks.",
+        "Mid-turn socket drop never replays an already-sent prompt, reconnects cleanly for the next turn, and `TestP2PReconnectZeroHonchoOrOTAImports` continues to pass."
+      ],
+      "verification": [
+        {
+          "method": "go test -race -count=1 -v ./internal/chat -run 'Test.*P2P|Test.*Tailscale|Test.*Unified|Test.*Persona|TestReconnect'",
+          "expected": "Updated `peer_router_test.go`, `p2p_transport_test.go`, `p2p_reconnect_test.go`, and task-created `p2p_tailscale_default_test.go` execute and pass (>0 tests), proving zero-flag Tailscale default, zero Honcho/relay/OTA background calls, negative auth rejection, path-truth rendering, and mid-turn no-replay."
+        },
+        {
+          "method": "go test -race -count=1 ./internal/chat",
+          "expected": "Full `internal/chat` package test suite passes with zero regressions in legacy `--legacy-honcho` or TUI tests."
+        }
+      ],
+      "stop_conditions": [
+        "Preserve the AST import boundary enforced by `TestP2PReconnectZeroHonchoOrOTAImports` (`p2p_reconnect.go` and `p2p_session.go` must not import `internal/honcho`, `internal/updates`, `internal/profile`, or `net/http`).",
+        "Stop if unrelated uncommitted changes exist in `internal/chat/`."
+      ],
+      "owner": "implementation",
+      "completion_evidence": [
+        "go test -race -count=1 ./internal/chat: PASS ok 27.682s (supervisor); parent re-run PASS ok 27.651s",
+        "go vet ./internal/chat: clean; go test -race -count=1 ./internal/profile: PASS 1.341s",
+        "Focused suite 34 PASS; baseline diff confirms only 14 allowed chat files changed/added, t1/t2/t3/t5/plan files byte-identical",
+        "Parent-approved scope expansion: internal/chat/beta_p2p_default_test.go updated to assert fail-closed default and explicit --legacy-honcho compatibility",
+        "Zero Honcho/relay/background-OTA default, 5-attempt jittered backoff + permanent-error zero retry, path re-evaluation/transitions, and truthful legacy proof formatting covered by tests"
+      ]
+    },
+    {
+      "id": "t5",
+      "title": "Default Tailscale node listener and Apple-simple init, trust, migrate-config, and TTY tsnet-login CLI commands",
+      "context": "In `internal/p2p/cli.go`, `geminised node` / `geminus p2p node` requires explicit `--listen` or `--udp-listen`/`--tcp-listen`/`--relay` flags plus explicit `--identity`, `--peer-pub`, and `--owner-pub` flags, and there is no one-step local setup (`init`/`trust`), config migration (`migrate-config`), or TTY-guarded `tsnet-login` subcommand.",
+      "expected_behavior": "1. Default `geminised node` / `geminus p2p node` behaviour (`internal/p2p/cli.go`): when `--tier 1` (default) and no `--listen`/`--udp-listen`/`--tcp-listen`/`--relay` flag is supplied, default to listening on `tailscale` (`mode=system`, port `8653` bound strictly to the host's verified Tailscale interface IPs via `t1`, with `--serve` enabled by default when no legacy one-shot bearer flag is used\u2014while preserving legacy one-shot behaviour when explicit `--udp-listen`/`--tcp-listen`/`--relay` flags are passed so `test/p2p_binary_test.go` and `scripts/pcert_lab.py` remain 100% compatible!). Default `--identity` to `<HERMES_HOME>/p2p/identity.key`, load all allowlisted client public keys from `--peer-pub` and/or `<HERMES_HOME>/p2p/authorized_clients/*.pub.json`, and default `--owner-pub` from `geminise.json` `human_pubkeys` or `<HERMES_HOME>/p2p/owner.pub` when omitted (failing closed if any required identity/allowlist/owner key is missing). 2. Add `geminus p2p init` (idempotently generates `0600` `<HERMES_HOME>/p2p/identity.key`, `0644` `identity.pub.json`, and `0600` `<HERMES_HOME>/geminus_human.key` on client hosts without overwriting existing keys, printing peer public key path and SHA-256 fingerprint), `geminus p2p trust <peer> <pub.json>` (validates `PeerPublic` JSON, prints fingerprint, and writes `<HERMES_HOME>/p2p/peers/<peer>.pub.json` atomically), `geminus p2p migrate-config [--dry-run|--apply]` (invoking `t3`'s migration helper), and `geminus p2p tsnet-login` (refuses to run unless stdin/stdout are interactive TTYs, performs one bounded interactive `tsnet` login for `<HERMES_HOME>/p2p/tsnet/host`, and never writes auth URLs to non-TTY pipes or files). 3. Extend `test/p2p_binary_test.go` (or add `test/p2p_tailscale_cli_test.go`) to exercise compiled `geminised` / `geminus` `p2p init`, `p2p trust`, `p2p migrate-config`, non-TTY `tsnet-login` refusal, and loopback `tailscale` `mode=system` end-to-end PQ turns plus negative wrong-key/wrong-owner/A4-redirect refusals.",
+      "status": "done",
+      "depends_on": [
+        "t1",
+        "t2",
+        "t3"
+      ],
+      "allowed_paths": [
+        "internal/p2p/cli.go",
+        "internal/p2p/cli_setup.go",
+        "internal/p2p/cli_tailscale_test.go",
+        "test/p2p_binary_test.go",
+        "test/p2p_tailscale_cli_test.go"
+      ],
+      "forbidden_paths": [
+        "internal/p2pcrypto/",
+        "internal/p2pwire/",
+        "plugin/",
+        "scripts/pcert_lab.py",
+        "verification/pcert/lean/",
+        "verification/pcert/proverif/"
+      ],
+      "acceptance": [
+        "Existing `TestCompiledGeminisedDirectUDPAndTwoHopRelay` and `TestCompiledGeminisedBridgeCmdAndTier2Guardrails` in `test/p2p_binary_test.go` pass unchanged (preserving `scripts/pcert_lab.py` CLI compatibility).",
+        "`geminus p2p init` creates `0700`/`0600` keys without overwriting existing keys; `geminus p2p trust <peer> <file>` installs `<HERMES_HOME>/p2p/peers/<peer>.pub.json`; `geminus p2p migrate-config --dry-run` and `--apply` safely migrate legacy relay/tsnet configs.",
+        "`geminus p2p tsnet-login` exits non-zero immediately when stdout/stdin is not a TTY, printing zero login URLs.",
+        "Compiled binary loopback system-Tailscale E2E test verifies valid PQ + Ed25519 turn execution and fail-closed rejection of unallowlisted client identity, forged owner key, and cross-peer A4 prompt redirection."
+      ],
+      "verification": [
+        {
+          "method": "go test -race -count=1 -v ./internal/p2p -run 'TestCLI|TestTailscaleCLI'",
+          "expected": "Task-created `internal/p2p/cli_tailscale_test.go` executes and passes (>0 tests)."
+        },
+        {
+          "method": "go test -count=1 -v ./test -run 'TestCompiledGeminised'",
+          "expected": "Both existing `test/p2p_binary_test.go` tests and task-created `test/p2p_tailscale_cli_test.go` compiled-binary tests execute and pass."
+        }
+      ],
+      "stop_conditions": [
+        "Do not break any CLI flag or `READY` output line consumed by `scripts/pcert_lab.py`.",
+        "Never touch real `~/.hermes` directories during tests; scope `HERMES_HOME` to `t.TempDir()`."
+      ],
+      "owner": "implementation",
+      "completion_evidence": [
+        "go test -race -count=1 -v ./internal/p2p -run TestCLI|TestTailscaleCLI: 15 PASS (supervisor); parent full p2p race PASS ok 31.377s",
+        "go test -count=1 -v ./test -run TestCompiledGeminised: PASS (existing 2 + new compiled tests); parent re-run PASS ok 8.680s",
+        "CGO_ENABLED=0 go test -tags notsnet -count=1 ./internal/p2p: PASS ok 20.338s; go vet clean; internal/profile PASS 1.304s",
+        "Baseline audit: only 4 allowed files changed/added (cli.go, cli_setup.go, cli_tailscale_test.go, test/p2p_tailscale_cli_test.go); test/p2p_binary_test.go untouched; t1/t2/t3 files byte-identical"
+      ]
+    },
+    {
+      "id": "t6",
+      "title": "Update architecture, protocol, privacy-spec, and README documentation and run full offline regression gates",
+      "context": "`README.md`, `docs/architecture.md`, `docs/protocol.md`, and `docs/p2p-privacy-spec.md` still describe Honcho or `tsnet` as defaults and omit Tailscale `mode=system` port `8653` default routing, direct-vs-DERP path verification semantics, background OTA disablement, tailnet ACL/tag least-privilege rules, restricted-network reachability, and the observer metadata visibility matrix.",
+      "expected_behavior": "Update `README.md`, `docs/architecture.md`, `docs/protocol.md`, and `docs/p2p-privacy-spec.md` (in clean British/repo prose matching each file's voice) to document: (1) `geminus PEER` default Tailscale (`mode=system`, TCP `8653` on Tailscale interface IPs) workflow and two-step `p2p init` / `p2p trust` pairing with zero per-peer transport config, (2) fail-closed policy (no silent fallback to Sibyl relay, Honcho, Nostr, or push; migration via `geminus p2p migrate-config`; explicit `--legacy-honcho` / `--transport` / `--p2p --p2p-tier 2` opt-ins), (3) direct-vs-DERP path truth in banner, `/status`, and `/proof` plus `require_direct` option, (4) Layer 1+2+3 security composition (what Tailscale WireGuard adds and does not add, why PQ `Noise_IK` + Ed25519 remain mandatory), least-privilege tailnet ACL HuJSON snippet (`autogroup:owner` -> `tag:geminus-node:8653`) and key-expiry policy, (5) background OTA suppression and zero-DNS IP-literal dialing, (6) observer visibility table (LAN/ISP, Tailscale control plane, Tailscale DERP, tailnet admin/sibling peer) with explicit non-claim of Tor-level anonymity, and (7) restricted-network behaviour (UDP blocked -> DERP TCP/443 with warning; all outbound blocked -> fail-closed). Execute full repository Go, `notsnet`, cross-build, Python bridge, and formal proof checks.",
+      "status": "done",
+      "depends_on": [
+        "t4",
+        "t5"
+      ],
+      "allowed_paths": [
+        "README.md",
+        "docs/architecture.md",
+        "docs/protocol.md",
+        "docs/p2p-privacy-spec.md"
+      ],
+      "forbidden_paths": [
+        "docs/p2p-certification-contract.md",
+        "internal/",
+        "cmd/",
+        "plugin/",
+        "verification/pcert/lean/",
+        "verification/pcert/proverif/"
+      ],
+      "acceptance": [
+        "Documentation accurately reflects implemented commands, config schema, port `8653`, direct-vs-DERP `/status` and `/proof` semantics, least-privilege Tailscale ACL policy, restricted-network limits, and observer visibility boundaries without claiming Tor-level anonymity for Tailscale.",
+        "`docs/p2p-certification-contract.md` (frozen P-CERT v1 contract) remains untouched.",
+        "Full Go test suite (`-race` and `-tags notsnet`), Python bridge tests, `geminus verify`, and 6-target `CGO_ENABLED=0` cross-compilation pass."
+      ],
+      "verification": [
+        {
+          "method": "go vet ./... && go test -race -count=1 ./... && CGO_ENABLED=0 go test -tags notsnet -count=1 ./...",
+          "expected": "All Go packages vet cleanly and pass both standard and `notsnet` test suites with zero failures."
+        },
+        {
+          "method": "python3 -m unittest discover -s plugin/geminish/tests -v && GEMINISE_CONFIG=/nonexistent pytest -p no:cacheprovider plugin/tests -q",
+          "expected": "All Python `geminish` and `p2p_bridge.py` Layer 3 unit tests pass."
+        },
+        {
+          "method": "go run ./cmd/geminus verify",
+          "expected": "Prints 6/6 `PASS` out-of-the-box P2P cryptographic & wire-privacy checks and exits 0."
+        }
+      ],
+      "stop_conditions": [
+        "Do not modify the frozen certification contract `docs/p2p-certification-contract.md`.",
+        "If any test fails during full-suite verification, stop and hand back to the owning implementation task rather than editing `internal/` inside `t6`."
+      ],
+      "owner": "implementation",
+      "completion_evidence": [
+        "Docs updated: README.md, docs/architecture.md, docs/protocol.md, docs/p2p-privacy-spec.md; docs/p2p-certification-contract.md byte-identical; 3-doc final correction removed stale failure snapshots",
+        "t8 test-only remediation (4 files, +7/-6): legacy relay/Honcho E2E tests opt in explicitly with --transport relay / --legacy-honcho; assertions unchanged",
+        "Final combined tree: go vet ./... exit 0; go test -race -count=1 ./... exit 0 (including internal/p2p and test); CGO_ENABLED=0 go test -tags notsnet -count=1 ./... exit 0; git diff --check exit 0",
+        "Other offline gates from t6 run: Python unittest 60 OK, pytest 116 passed, geminus verify 6/6 PASS, crossbuild 6 targets, Lean 4 exit 0, ProVerif 5/5 true",
+        "Live multi-host OS tailscaled NAT/DERP validation (t7) and live Windows runtime execution were not performed; docs keep these limits explicit"
+      ]
+    },
+    {
+      "id": "t7",
+      "title": "Owner-approval-gated live multi-host Tailscale setup, direct-vs-DERP path verification, and restricted-network audit",
+      "context": "Offline unit, fake-LocalAPI, and loopback integration tests in `t1`..`t6` prove code logic, fail-closed policy, path classification, log redaction, and Layer 2/3 PQ + Ed25519 cryptography, but cannot claim live OS `tailscaled` interoperability, real NAT UDP hole-punching, or live Tailscale DERP fallback across physical hosts without owner-approved host/tailnet actions.",
+      "expected_behavior": "After explicit owner approval of `Q1-owner-live-tailscale-approval`: (1) Stop the old stuck `geminus p2p node --listen tailscale:mode=tsnet,addr=:0` process and rotate/clean its unauthenticated state and multi-megabyte log after owner sign-off. (2) Verify OS Tailscale installation and login (`tailscale status`) on the two authorized test hosts, and apply owner-approved tailnet ACL/tag rules (`autogroup:owner` -> `tag:geminus-node:8653`). (3) Run `geminus p2p migrate-config --dry-run` (review diff with owner, then `--apply`) and verify `0700`/`0600` permissions on `~/.hermes/p2p/` keys and configs. (4) Start `geminised node --bridge-cmd \"python3 .../cli.py p2p-exec\"` on the remote host (verifying `READY TAILSCALE-SYSTEM 100.x.y.z:8653` and `ss`/`lsof` confirming no `0.0.0.0:8653` listener). (5) From the client host, run `geminus <peer>` with zero P2P flags and capture `/status`, `/proof`, `tailscale status --json`, and `tailscale ping --c=1 <peer>` confirming `DIRECT P2P` when UDP is permitted. (6) On an owner-authorized test host only (using temporary local host firewall rule approved by owner, never touching third-party controls), block outbound UDP `41641`/ephemeral WireGuard UDP to force Tailscale DERP fallback over TCP/443; verify `geminus <peer>` reports `RELAYED via Tailscale DERP (<region>) \u2014 direct UDP P2P infeasible` (never `direct`), test reconnect and mid-turn drop no-replay, restore host firewall rule, and record raw evidence and untested boundaries in `plans/tailscale-default/live-verification-report.md`.",
+      "status": "blocked",
+      "depends_on": [
+        "t6"
+      ],
+      "allowed_paths": [
+        "plans/tailscale-default/"
+      ],
+      "forbidden_paths": [
+        "cmd/",
+        "internal/",
+        "plugin/",
+        "docs/",
+        "verification/pcert/"
+      ],
+      "acceptance": [
+        "Explicit owner approval is recorded for every host install, tailnet login/tag/ACL change, live `~/.hermes` migration, and temporary host-firewall DERP test before execution.",
+        "`geminised node` binds exclusively to the remote host's Tailscale interface IP(s) on port `8653` (`0` wildcard `0.0.0.0` listeners).",
+        "`geminus <peer>` (with zero P2P flags) completes multi-turn interactive turns, `/status`, `/proof`, and `/reconnect`, matching `tailscale status --json` on both direct UDP and forced-DERP paths without ever presenting DERP as direct.",
+        "Zero login URLs, secrets, or prompts appear in process logs, and zero requests hit Honcho or Sibyl relay/OTA during live sessions.",
+        "Evidence report distinguishes verified host pairs/OSes from untested platforms (e.g., live Windows kernel DACL / Windows Tailscale Named Pipe if no Windows host is tested)."
+      ],
+      "verification": [
+        {
+          "method": "tailscale status --json && geminus <approved-peer> <<< $'/status\\n/proof\\n/reconnect\\n/status\\n/quit\\n'",
+          "expected": "`/status` and `/proof` output matches `tailscale status --json` active `CurAddr` (direct) or `Relay` (DERP region), `honcho=disabled`, `reconnects=1`, and exit code 0."
+        },
+        {
+          "method": "Manual inspection of `plans/tailscale-default/live-verification-report.md` and daemon stderr/journal logs",
+          "expected": "Report records exact commit SHA, sanitized `tailscale status`/`ping` evidence, socket bind table, direct-vs-DERP transition output, and confirms 0 `login.tailscale.com` URLs or secrets in logs."
+        }
+      ],
+      "stop_conditions": [
+        "BLOCKED until the owner explicitly approves `Q1-owner-live-tailscale-approval`.",
+        "Stop immediately before installing Tailscale, running `tailscale up`, creating auth keys, modifying tailnet ACLs, killing live processes, changing host firewall rules, or editing `~/.hermes/geminus.json` if any sub-action was not explicitly approved.",
+        "Never test on unauthorized third-party networks and never evade or disable third-party security controls.",
+        "Never write raw tailnet auth keys, login URLs, private keys, or private owner prompts into `plans/tailscale-default/live-verification-report.md`."
+      ],
+      "owner": "verification",
+      "completion_evidence": []
+    }
+  ]
+}
