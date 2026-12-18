@@ -116,6 +116,7 @@ func TestInteractiveSlashTransportSwitchPreservesSessionID(t *testing.T) {
 	}
 
 	peer := profile.LocalP2PPeer{
+		Name:             "peer-a",
 		Identity:         clientIDPath,
 		PeerPub:          serverPubPath,
 		OwnerKey:         ownerKeyPath,
@@ -132,9 +133,24 @@ func TestInteractiveSlashTransportSwitchPreservesSessionID(t *testing.T) {
 			},
 		},
 	}
-	activeName, activeSpec, allSpecs, err := resolvePeerTransports(peer, "")
+	// Normal default resolution (requested == "") must ignore DefaultTransport: "relay"
+	// and select system Tailscale.
+	defName, defSpec, _, err := resolvePeerTransports(peer, "")
 	if err != nil {
-		t.Fatalf("resolvePeerTransports: %v", err)
+		t.Fatalf("resolvePeerTransports default: %v", err)
+	}
+	if defName != "tailscale" || defSpec == nil || defSpec.Mode != "system" || defSpec.Addr != tsAddr {
+		t.Fatalf("expected default resolution to pick system tailscale (%s), got name=%q spec=%+v", tsAddr, defName, defSpec)
+	}
+
+	// Explicit --transport relay opt-in selects relay, and /transport tailscale
+	// switches mid-session while preserving SessionID.
+	activeName, activeSpec, allSpecs, err := resolvePeerTransports(peer, "relay")
+	if err != nil {
+		t.Fatalf("resolvePeerTransports(relay): %v", err)
+	}
+	if activeName != "relay" {
+		t.Fatalf("activeName = %q, want relay", activeName)
 	}
 
 	cfg := p2pConfig{
@@ -155,6 +171,7 @@ func TestInteractiveSlashTransportSwitchPreservesSessionID(t *testing.T) {
 
 	script := strings.Join([]string{
 		"hello-via-relay",
+		"/proof",
 		"/transport",
 		"/transport unknown-proto",
 		"/transport tailscale",
@@ -177,19 +194,73 @@ func TestInteractiveSlashTransportSwitchPreservesSessionID(t *testing.T) {
 	if !strings.Contains(gotErr, "transport switch failed") {
 		t.Fatalf("expected error on unknown transport, stderr=%q", gotErr)
 	}
-	if !strings.Contains(gotOut, "p2p transport switched: tailscale (tier1 · tailscale-system") {
+	switchIdx := strings.Index(gotOut, "p2p transport switched: tailscale (tier1 · tailscale-system")
+	if switchIdx < 0 {
 		t.Fatalf("expected transport switched notice in stdout=%q", gotOut)
 	}
-	if !strings.Contains(gotOut, "bearer:        tailscale-system") {
-		t.Fatalf("expected /proof to report tailscale-system, stdout=%q", gotOut)
+	beforeSwitch := gotOut[:switchIdx]
+	afterSwitch := gotOut[switchIdx:]
+	if strings.Contains(beforeSwitch, "sibyl_relay:   not used") {
+		t.Fatalf("explicit relay session /proof must not claim sibyl_relay: not used:\n%s", beforeSwitch)
 	}
-	for _, want := range []string{"transport=tailscale bearer=tailscale-system", "reconnects=1", "/reconnect", "/transport"} {
+	if !strings.Contains(afterSwitch, "bearer:        tailscale-system") {
+		t.Fatalf("expected /proof after switch to report tailscale-system, stdout=%q", afterSwitch)
+	}
+	if !strings.Contains(afterSwitch, "sibyl_relay:   not used") || !strings.Contains(afterSwitch, "network_path:") {
+		t.Fatalf("expected Tailscale /proof to include network_path and sibyl_relay: not used:\n%s", afterSwitch)
+	}
+	for _, want := range []string{"transport=tailscale bearer=tailscale-system", "path=unknown(unverified)", "reconnects=1", "/reconnect", "/transport"} {
 		if !strings.Contains(gotOut, want) {
 			t.Fatalf("missing %q in output: %s", want, gotOut)
 		}
 	}
 	if !strings.Contains(gotOut, "hello-via-relay+hello-via-tailscale+hello-after-reconnect") {
 		t.Fatalf("expected sessionID continuity across relay -> tailscale switch, stdout=%q", gotOut)
+	}
+}
+
+func TestResolvePeerTransportsIgnoresLegacyRelayAndTSNetByDefault(t *testing.T) {
+	reqDirect := true
+	peer := profile.LocalP2PPeer{
+		Name:             "mirai",
+		TailscaleNode:    "mirai-box",
+		RequireDirect:    &reqDirect,
+		Relay:            "wss://sibyl.example/geminise/relay",
+		SlotIn:           "11",
+		SlotOut:          "22",
+		DefaultTransport: "relay",
+		Transports: map[string]profile.TransportRouteConfig{
+			"tailscale": {
+				Mode:     "tsnet",
+				Addr:     "mirai:8653",
+				StateDir: "/tmp/old-tsnet",
+			},
+		},
+	}
+
+	name, spec, all, err := resolvePeerTransports(peer, "")
+	if err != nil {
+		t.Fatalf("resolvePeerTransports default: %v", err)
+	}
+	if name != "tailscale" || spec == nil {
+		t.Fatalf("expected tailscale default, got name=%q spec=%+v", name, spec)
+	}
+	if spec.Mode != "system" || spec.Addr != "mirai-box:8653" || spec.StateDir != "" {
+		t.Fatalf("expected system mode mirai-box:8653 without state_dir, got %+v", spec)
+	}
+	if spec.Extra["tailscale_node"] != "mirai-box" || spec.Extra["require_direct"] != "true" {
+		t.Fatalf("expected tailscale_node and require_direct in Extra, got %+v", spec.Extra)
+	}
+	if got := transportSpecSummary(p2p.TransportSpec{Driver: "tailscale", Addr: "mirai:8653"}); got != "tailscale/system (mirai:8653)" {
+		t.Fatalf("transportSpecSummary(empty mode) = %q, want tailscale/system (mirai:8653)", got)
+	}
+
+	relayName, relaySpec, _, err := resolvePeerTransports(peer, "relay")
+	if err != nil || relayName != "relay" || relaySpec == nil || relaySpec.URL != peer.Relay {
+		t.Fatalf("explicit --transport relay failed: name=%q spec=%+v err=%v", relayName, relaySpec, err)
+	}
+	if _, ok := all["tailscale"]; !ok {
+		t.Fatalf("expected synthesized tailscale in available transports: %+v", all)
 	}
 }
 

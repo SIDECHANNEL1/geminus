@@ -100,7 +100,7 @@ func parseArgs(args []string) request {
 				r.badUsage = true
 			}
 			i = len(args) - 1
-		case i == 0 && arg == "persona":
+		case !usedPersonaCmd && !r.list && r.persona == "" && arg == "persona":
 			usedPersonaCmd = true
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++
@@ -113,6 +113,15 @@ func parseArgs(args []string) request {
 		case arg == "--transport" || arg == "-T":
 			v := strings.ToLower(strings.TrimSpace(value()))
 			if v == "honcho" || v == "legacy-honcho" {
+				r.legacyHoncho = true
+			} else if v != "" {
+				r.transport = v
+			}
+		case strings.HasPrefix(arg, "--transport="):
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--transport=")))
+			if v == "" {
+				r.badUsage = true
+			} else if v == "honcho" || v == "legacy-honcho" {
 				r.legacyHoncho = true
 			} else {
 				r.transport = v

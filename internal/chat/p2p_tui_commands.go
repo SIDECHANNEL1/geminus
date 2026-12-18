@@ -47,35 +47,26 @@ func handleP2PLiveCommand(
 
 	switch cmd {
 	case "/proof":
-		if cur := conn.Endpoint(); cur != nil {
-			pr.line(cur.SecurityProof(ownerPub).FormatDetailed())
+		if detailed := formatP2PProofOutput(ctx, conn, ownerPub); detailed != "" {
+			updateP2PLiveBanner(lv, pr, conn, tierLabel, ownerPub)
+			pr.line(detailed)
 		}
 		return "", "", true
 	case "/reconnect":
 		pr.line(pr.accent("◆ ") + "reconnecting P2P session…")
-		if _, err := conn.Reconnect(ctx); err != nil {
+		newEP, err := conn.Reconnect(ctx)
+		updateP2PLiveBanner(lv, pr, conn, tierLabel, ownerPub)
+		if err != nil {
 			pr.line(pr.fail("✗ reconnect failed: " + sanitize(err.Error())))
 		} else {
 			pr.line(pr.accent("◆ ") + "P2P reconnected (fresh Noise_IK session)")
+			printP2PLivePathHeadline(pr, newEP, ownerPub)
 		}
 		return "", "", true
 	case "/status":
-		storeState := "off"
-		if store != nil {
-			storeState = "encrypted (" + cfg.storeDir + ")"
-		}
-		otaState := "disabled"
-		if ota != nil {
-			otaState = ota.Summary()
-		}
-		bearerKind := "closed"
-		if cur := conn.Endpoint(); cur != nil && cur.Bearer != nil {
-			bearerKind = cur.Bearer.Kind()
-		}
-		pr.line(fmt.Sprintf(
-			"p2p status: mode=%s transport=%s bearer=%s peer=%s session=%s runtime=%s %s cwd=%s turn_timeout=%s turns=%d reconnects=%d cover=%t store=%s honcho=disabled ota=%s",
-			tierLabel, p2pTransportName(*cfg), bearerKind, peerShort, *sessionID, cfg.runtime, formatP2PTuningSummary(*cfg), cfg.cwd, turnTimeout, turns, conn.ReconnectCount(), cfg.cover, storeState, otaState,
-		))
+		statusLine := formatP2PStatusLine(ctx, conn, *cfg, tierLabel, peerShort, *sessionID, store, ota, turnTimeout, turns)
+		updateP2PLiveBanner(lv, pr, conn, tierLabel, ownerPub)
+		pr.line(statusLine)
 		return "", "", true
 	case "/help":
 		pr.line("p2p commands: /persona [NAME], /transport [NAME], /reconnect, /harness [ID], /model [NAME|reset], /effort [LEVEL|reset], /mode [MODE], /cwd [DIR], !cd [DIR], !pwd, /new [ID], /proof, /status, /update [...], /post-human [on|off], /clawd [on|off], /quit")
@@ -133,11 +124,10 @@ func handleP2PLiveCommand(
 			return arg, "", true
 		}
 		var items []menuItem
-		subtitle := "Select peer to connect"
+		subtitle := "Trusted Tailscale P2P peers · honcho=disabled"
 		if cfg.listPeers != nil {
 			peers := cfg.listPeers(ctx)
 			items = peerMenuItems(peers, cfg.peerName, time.Now())
-			subtitle = "P2P and legacy Honcho peers"
 		} else {
 			items = make([]menuItem, 0, len(cfg.knownPeers))
 			for _, p := range cfg.knownPeers {

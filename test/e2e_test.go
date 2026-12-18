@@ -143,7 +143,8 @@ func TestGeminusAndTheRealBridgeAgreeThroughHoncho(t *testing.T) {
 
 	run := func(input string, args ...string) (string, string, int) {
 		t.Helper()
-		cmd := exec.Command(geminus, args...)
+		fullArgs := append([]string{"--legacy-honcho"}, args...)
+		cmd := exec.Command(geminus, fullArgs...)
 		cmd.Env = append(os.Environ(), "HERMES_HOME="+here, "HOME="+t.TempDir(), "NO_COLOR=1", "GEMINUS_UPDATES_URL="+srv.URL)
 		cmd.Stdin = strings.NewReader(input)
 		var out, errs bytes.Buffer
@@ -423,7 +424,7 @@ func TestEd25519OnlyBridgeAcceptsHumanKeyAndRefusesGroupHMAC(t *testing.T) {
 	}
 
 	// 2. Real geminus with Ed25519 key succeeds end-to-end against real Python bridge.
-	cmd := exec.Command(geminus, "persona", "mirai", "--harness", "hermes")
+	cmd := exec.Command(geminus, "--legacy-honcho", "persona", "mirai", "--harness", "hermes")
 	cmd.Env = append(os.Environ(), "HERMES_HOME="+here, "HOME="+t.TempDir(), "NO_COLOR=1", "GEMINUS_UPDATES_URL="+srv.URL)
 	cmd.Stdin = strings.NewReader("ed25519 works\n")
 	var out, errs bytes.Buffer

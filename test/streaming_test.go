@@ -188,7 +188,7 @@ ready:
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, geminus, "mirai", "hermes")
+	cmd := exec.CommandContext(ctx, geminus, "--legacy-honcho", "mirai", "hermes")
 	cmd.Env = append(os.Environ(),
 		"HERMES_HOME="+here,
 		"GEMINISE_CONFIG="+filepath.Join(here, "geminise.json"),

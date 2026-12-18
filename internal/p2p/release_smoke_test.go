@@ -229,7 +229,7 @@ func TestCompiledReleaseBinaryE2ESmoke(t *testing.T) {
 
 	runClient := func(stdin string) string {
 		t.Helper()
-		c := exec.CommandContext(ctx, geminusBin, "sibyl", "--no-ota")
+		c := exec.CommandContext(ctx, geminusBin, "sibyl", "--transport", "relay", "--no-ota")
 		c.Env = append(os.Environ(), "HOME="+home, "HERMES_HOME="+home)
 		c.Stdin = strings.NewReader(stdin)
 		var outBuf, errBuf bytes.Buffer
@@ -264,7 +264,7 @@ func TestCompiledReleaseBinaryE2ESmoke(t *testing.T) {
 	chA := make(chan res, 1)
 	chB := make(chan res, 1)
 	runConcurrent := func(prompt string, ch chan<- res) {
-		c := exec.CommandContext(ctx, geminusBin, "sibyl", "--no-ota")
+		c := exec.CommandContext(ctx, geminusBin, "sibyl", "--transport", "relay", "--no-ota")
 		c.Env = append(os.Environ(), "HOME="+home, "HERMES_HOME="+home)
 		c.Stdin = strings.NewReader(prompt + "\n/quit\n")
 		var ob, eb bytes.Buffer

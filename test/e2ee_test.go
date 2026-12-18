@@ -157,7 +157,7 @@ func TestGeminusAndBridgeCommunicateEndToEndOverE2EE(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	cmd := exec.Command(geminus, "persona", "mirai", "--harness", "hermes")
+	cmd := exec.Command(geminus, "--legacy-honcho", "persona", "mirai", "--harness", "hermes")
 	cmd.Env = append(os.Environ(),
 		"HERMES_HOME="+here,
 		"HOME="+t.TempDir(),

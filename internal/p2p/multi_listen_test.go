@@ -862,9 +862,9 @@ func TestServeMultiListenersValidatesTSNetStateDirs(t *testing.T) {
 			},
 		},
 		{
-			name: "two_tsnet_default_mode_and_one_empty_state_dir",
+			name: "two_tsnet_mixed_case_mode_and_one_empty_state_dir",
 			specs: []TransportSpec{
-				{Driver: "tailscale", Addr: ":4431", StateDir: dirA},
+				{Driver: "tailscale", Mode: "tsnet", Addr: ":4431", StateDir: dirA},
 				{Driver: "tailscale", Mode: "TSNET", Addr: ":4432", StateDir: "   "},
 			},
 		},
@@ -916,12 +916,13 @@ func TestServeMultiListenersValidatesTSNetStateDirs(t *testing.T) {
 		})
 	}
 
-	// Single tsnet listener with omitted StateDir remains allowed (even alongside system mode).
+	// Single tsnet listener with omitted StateDir remains allowed alongside system mode (explicit or default).
 	if err := validateMultiListenerSpecs([]TransportSpec{
 		{Driver: "tailscale", Mode: "tsnet", Addr: ":4431"},
 		{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:0"},
+		{Driver: "tailscale", Addr: "127.0.0.1:0"},
 	}); err != nil {
-		t.Fatalf("single tsnet listener with empty StateDir should be allowed, got %v", err)
+		t.Fatalf("single tsnet listener with empty StateDir alongside system listeners should be allowed, got %v", err)
 	}
 
 	// Multiple tsnet listeners with distinct StateDir paths pass validation.
@@ -930,5 +931,57 @@ func TestServeMultiListenersValidatesTSNetStateDirs(t *testing.T) {
 		{Driver: "tailscale", Mode: "tsnet", Addr: ":4432", StateDir: dirB},
 	}); err != nil {
 		t.Fatalf("distinct tsnet StateDir paths should pass validation, got %v", err)
+	}
+}
+
+func TestDefaultTSNetStateDirAndHostname(t *testing.T) {
+	origHermesFn := tsnetHermesHomeFn
+	origCfgFn := tsnetUserConfigDirFn
+	origHostFn := tsnetOSHostnameFn
+	t.Cleanup(func() {
+		tsnetHermesHomeFn = origHermesFn
+		tsnetUserConfigDirFn = origCfgFn
+		tsnetOSHostnameFn = origHostFn
+	})
+
+	hermesHome := t.TempDir()
+	t.Setenv("HERMES_HOME", hermesHome)
+	tsnetOSHostnameFn = func() (string, error) {
+		return "Chrome_Workstation.local", nil
+	}
+
+	gotDir, err := DefaultTSNetStateDir()
+	if err != nil {
+		t.Fatalf("DefaultTSNetStateDir: %v", err)
+	}
+	wantDir, err := normalizeTSNetStateDir(filepath.Join(hermesHome, "p2p", "tsnet", "host"))
+	if err != nil {
+		t.Fatalf("normalizeTSNetStateDir: %v", err)
+	}
+	if gotDir != wantDir {
+		t.Fatalf("DefaultTSNetStateDir() = %q, want %q", gotDir, wantDir)
+	}
+	if gotHost := DefaultTSNetHostname(); gotHost != "geminus-chrome-workstation-local" {
+		t.Fatalf("DefaultTSNetHostname() = %q, want geminus-chrome-workstation-local", gotHost)
+	}
+
+	// Fallback to os.UserConfigDir()/geminus/tsnet/host only when HERMES_HOME cannot be resolved.
+	fallbackBase := t.TempDir()
+	tsnetHermesHomeFn = func() (string, error) {
+		return "", errors.New("hermes home unavailable")
+	}
+	tsnetUserConfigDirFn = func() (string, error) {
+		return fallbackBase, nil
+	}
+	gotFallback, err := DefaultTSNetStateDir()
+	if err != nil {
+		t.Fatalf("DefaultTSNetStateDir fallback: %v", err)
+	}
+	wantFallback, err := normalizeTSNetStateDir(filepath.Join(fallbackBase, "geminus", "tsnet", "host"))
+	if err != nil {
+		t.Fatalf("normalizeTSNetStateDir fallback: %v", err)
+	}
+	if gotFallback != wantFallback {
+		t.Fatalf("DefaultTSNetStateDir() fallback = %q, want %q", gotFallback, wantFallback)
 	}
 }

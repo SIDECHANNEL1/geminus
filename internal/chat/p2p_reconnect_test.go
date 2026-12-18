@@ -10,6 +10,8 @@ import (
 	"go/token"
 	"net"
 	"net/http/httptest"
+	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -433,7 +435,7 @@ func TestP2PConnectorSwitchReconnectUsesNewRouteAndSession(t *testing.T) {
 }
 
 func TestP2PReconnectZeroHonchoOrOTAImports(t *testing.T) {
-	for _, file := range []string{"p2p_reconnect.go", "p2p_session.go", "p2p_transport.go"} {
+	for _, file := range []string{"p2p_reconnect.go", "p2p_session.go", "p2p_transport.go", "p2p_rich.go"} {
 		f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
 		if err != nil {
 			t.Fatalf("parse %s: %v", file, err)
@@ -668,47 +670,389 @@ func TestP2PConnectorStreamKeepaliveKeepsAliveAndDetectsDeadSocket(t *testing.T)
 }
 
 func TestReconnectDialTimeoutForTSNet(t *testing.T) {
-	tsnetDefault := p2p.TransportSpec{Driver: "tailscale", Addr: "peer:8653"}
+	systemDefault := p2p.TransportSpec{Driver: "tailscale", Addr: "peer:8653"}
 	tsnetExplicit := p2p.TransportSpec{Driver: "tailscale", Mode: "TSNET", Addr: "peer:8653"}
 	tsSystem := p2p.TransportSpec{Driver: "tailscale", Mode: "system", Addr: "127.0.0.1:8653"}
 	relaySpec := p2p.TransportSpec{Driver: "relay", URL: "wss://example/relay"}
 
 	cases := []struct {
-		name string
-		cfg  p2pConfig
-		want time.Duration
+		name        string
+		cfg         p2pConfig
+		wantDial    time.Duration
+		wantMidTurn time.Duration
 	}{
 		{
-			name: "tsnet_default_mode_60s_caps_at_45s",
-			cfg:  p2pConfig{timeout: 60 * time.Second, transportSpec: &tsnetDefault},
-			want: 45 * time.Second,
+			name:        "empty_mode_defaults_to_system_15s_and_10s",
+			cfg:         p2pConfig{timeout: 60 * time.Second, transportSpec: &systemDefault},
+			wantDial:    15 * time.Second,
+			wantMidTurn: 10 * time.Second,
 		},
 		{
-			name: "tsnet_explicit_mode_0_uses_45s",
-			cfg:  p2pConfig{timeout: 0, transportSpec: &tsnetExplicit},
-			want: 45 * time.Second,
+			name:        "tsnet_explicit_mode_60s_caps_at_45s_and_30s",
+			cfg:         p2pConfig{timeout: 60 * time.Second, transportSpec: &tsnetExplicit},
+			wantDial:    45 * time.Second,
+			wantMidTurn: 30 * time.Second,
 		},
 		{
-			name: "tsnet_smaller_timeout_respected",
-			cfg:  p2pConfig{timeout: 5 * time.Second, transportSpec: &tsnetExplicit},
-			want: 5 * time.Second,
+			name:        "tsnet_explicit_mode_0_uses_45s_and_30s",
+			cfg:         p2pConfig{timeout: 0, transportSpec: &tsnetExplicit},
+			wantDial:    45 * time.Second,
+			wantMidTurn: 30 * time.Second,
 		},
 		{
-			name: "tailscale_system_caps_at_15s",
-			cfg:  p2pConfig{timeout: 60 * time.Second, transportSpec: &tsSystem},
-			want: 15 * time.Second,
+			name:        "tsnet_smaller_timeout_respected",
+			cfg:         p2pConfig{timeout: 5 * time.Second, transportSpec: &tsnetExplicit},
+			wantDial:    5 * time.Second,
+			wantMidTurn: 5 * time.Second,
 		},
 		{
-			name: "relay_caps_at_15s",
-			cfg:  p2pConfig{timeout: 60 * time.Second, transportSpec: &relaySpec},
-			want: 15 * time.Second,
+			name:        "tailscale_system_caps_at_15s_and_10s",
+			cfg:         p2pConfig{timeout: 60 * time.Second, transportSpec: &tsSystem},
+			wantDial:    15 * time.Second,
+			wantMidTurn: 10 * time.Second,
+		},
+		{
+			name:        "relay_caps_at_15s_and_10s",
+			cfg:         p2pConfig{timeout: 60 * time.Second, transportSpec: &relaySpec},
+			wantDial:    15 * time.Second,
+			wantMidTurn: 10 * time.Second,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := reconnectDialTimeout(tc.cfg); got != tc.want {
-				t.Fatalf("reconnectDialTimeout = %v, want %v", got, tc.want)
+			if got := reconnectDialTimeout(tc.cfg); got != tc.wantDial {
+				t.Fatalf("reconnectDialTimeout = %v, want %v", got, tc.wantDial)
+			}
+			if got := midTurnRecoverTimeout(tc.cfg); got != tc.wantMidTurn {
+				t.Fatalf("midTurnRecoverTimeout = %v, want %v", got, tc.wantMidTurn)
 			}
 		})
+	}
+}
+
+func TestP2PReconnectFiveAttemptBackoffAndPermanentErrorZeroRetry(t *testing.T) {
+	_, clientID, peerID, _, clientKeyPath, peerPubPath, ownerKeyPath := setupP2PTestKeys(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var recordedSleeps []time.Duration
+	origSleep := p2pReconnectSleep
+	p2pReconnectSleep = func(_ context.Context, d time.Duration) bool {
+		recordedSleeps = append(recordedSleeps, d)
+		return true
+	}
+	t.Cleanup(func() { p2pReconnectSleep = origSleep })
+
+	spec := p2p.TransportSpec{Driver: "tailscale", Addr: "mirai:8653"}
+	baseCfg := p2pConfig{
+		enabled:       true,
+		tier:          1,
+		identity:      clientKeyPath,
+		peerPub:       peerPubPath,
+		ownerKey:      ownerKeyPath,
+		transportName: "tailscale",
+		transportSpec: &spec,
+		timeout:       2 * time.Second,
+	}
+
+	// 1. Transient errors retry across all 5 attempts with exponential backoff [250ms, 500ms, 1s, 2s] (max cap 4s).
+	for _, transientErr := range []error{p2p.ErrTailscalePeerOffline, p2p.ErrBearerFailed} {
+		recordedSleeps = nil
+		var attempts atomic.Int32
+		conn := newP2PConnector(ctx, baseCfg, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil, nil)
+		conn.dialFn = func(context.Context, p2pConfig, *p2pcrypto.PeerIdentity, p2pcrypto.PeerPublic) (p2p.FrameConn, error) {
+			attempts.Add(1)
+			return nil, transientErr
+		}
+		_, err := conn.Reconnect(ctx)
+		conn.Close()
+		if err == nil || !errors.Is(err, p2pwire.ErrFailClosed) || !errors.Is(err, transientErr) {
+			t.Fatalf("transient %v: err = %v, want ErrFailClosed+%v", transientErr, err, transientErr)
+		}
+		if attempts.Load() != 5 {
+			t.Fatalf("transient %v: attempts = %d, want 5", transientErr, attempts.Load())
+		}
+		wantSleeps := []time.Duration{
+			250 * time.Millisecond,
+			500 * time.Millisecond,
+			1 * time.Second,
+			2 * time.Second,
+		}
+		if !reflect.DeepEqual(recordedSleeps, wantSleeps) {
+			t.Fatalf("transient %v: sleeps = %v, want %v", transientErr, recordedSleeps, wantSleeps)
+		}
+		if p2pClientReconnectMaxDelay != 4*time.Second {
+			t.Fatalf("p2pClientReconnectMaxDelay = %v, want 4s", p2pClientReconnectMaxDelay)
+		}
+	}
+
+	// 2. Permanent errors abort immediately on attempt 1 with zero retries and zero sleeps.
+	permanentErrs := []error{
+		p2p.ErrTailscaleUnavailable,
+		p2p.ErrTailscaleNotLoggedIn,
+		p2p.ErrTailscaleNeedsLogin,
+		p2p.ErrTailscaleKeyExpired,
+		p2p.ErrTailscaleAmbiguousPeer,
+		p2p.ErrTailscalePeerNotFound,
+		p2p.ErrTailscaleDirectRequired,
+		p2pcrypto.ErrPeerUnauthorized,
+	}
+	for _, permErr := range permanentErrs {
+		recordedSleeps = nil
+		var attempts atomic.Int32
+		conn := newP2PConnector(ctx, baseCfg, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil, nil)
+		conn.dialFn = func(context.Context, p2pConfig, *p2pcrypto.PeerIdentity, p2pcrypto.PeerPublic) (p2p.FrameConn, error) {
+			attempts.Add(1)
+			return nil, permErr
+		}
+		_, err := conn.Reconnect(ctx)
+		conn.Close()
+		if err == nil || !errors.Is(err, p2pwire.ErrFailClosed) || !errors.Is(err, permErr) {
+			t.Fatalf("permanent %v: err = %v, want ErrFailClosed+%v", permErr, err, permErr)
+		}
+		if attempts.Load() != 1 || len(recordedSleeps) != 0 {
+			t.Fatalf("permanent %v: attempts=%d sleeps=%v, want 1 attempt and 0 retries", permErr, attempts.Load(), recordedSleeps)
+		}
+	}
+}
+
+type fakePathReporterFrameConn struct {
+	p2p.FrameConn
+	state *fakePathState
+	disco *atomic.Int32
+	pass  *atomic.Int32
+}
+
+type fakePathState struct {
+	mu  sync.Mutex
+	rep p2p.TailscalePathReport
+}
+
+func (s *fakePathState) get() p2p.TailscalePathReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rep
+}
+
+func (s *fakePathState) set(rep p2p.TailscalePathReport) {
+	s.mu.Lock()
+	s.rep = rep
+	s.mu.Unlock()
+}
+
+func (f *fakePathReporterFrameConn) PathReport() p2p.TailscalePathReport {
+	return f.state.get()
+}
+
+func (f *fakePathReporterFrameConn) InspectPath(_ context.Context, allowDiscoProbe bool) (p2p.TailscalePathReport, error) {
+	if allowDiscoProbe {
+		f.disco.Add(1)
+	} else {
+		f.pass.Add(1)
+	}
+	return f.state.get(), nil
+}
+
+func TestP2PConnectorPathReevaluationTransitionsAndRequireDirectViolation(t *testing.T) {
+	origInterval := p2pStreamKeepaliveInterval
+	origWriteTimeout := p2pStreamKeepaliveWriteTimeout
+	p2pStreamKeepaliveInterval = 25 * time.Millisecond
+	p2pStreamKeepaliveWriteTimeout = 500 * time.Millisecond
+	t.Cleanup(func() {
+		p2pStreamKeepaliveInterval = origInterval
+		p2pStreamKeepaliveWriteTimeout = origWriteTimeout
+	})
+
+	_, clientID, peerID, ownerPub, clientKeyPath, peerPubPath, ownerKeyPath := setupP2PTestKeys(t)
+	ownerPriv, err := p2p.LoadOwnerPrivateKey(ownerKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			raw, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				fc := p2p.WrapNamedStreamFrameConn(c, "tailscale-system")
+				ep, aerr := p2p.AcceptSession(ctx, fc, peerID, []p2pcrypto.PeerPublic{clientID.Public()}, p2pwire.ModeP2PPrivacyTier1, nil)
+				if aerr != nil {
+					return
+				}
+				for ctx.Err() == nil {
+					if serr := ep.ServeOneTurn(ctx, []ed25519.PublicKey{ownerPub}, time.Millisecond, false,
+						func(_ context.Context, p p2pwire.PromptEnvelope, _ func(string)) (string, error) {
+							return "OK:" + p.Payload, nil
+						}); serr != nil {
+						return
+					}
+				}
+			}(raw)
+		}
+	}()
+
+	peerIP := netip.MustParseAddr("100.101.102.103")
+	directRep := p2p.TailscalePathReport{
+		Kind:        p2p.PathDirect,
+		PeerDNSName: "mirai.tailnet.ts.net",
+		PeerIP:      peerIP,
+		TargetAddr:  "100.101.102.103:8653",
+		Endpoint:    "203.0.113.14:41641",
+		Latency:     4200 * time.Microsecond,
+		CheckedAt:   time.Now(),
+	}
+	derpRep := p2p.TailscalePathReport{
+		Kind:             p2p.PathDERP,
+		PeerDNSName:      "mirai.tailnet.ts.net",
+		PeerIP:           peerIP,
+		TargetAddr:       "100.101.102.103:8653",
+		DERPRegionID:     7,
+		DERPRegionCode:   "tok",
+		Latency:          28500 * time.Microsecond,
+		InfeasibleReason: "direct UDP hole-punching did not converge (UDP blocked or symmetric NAT)",
+		CheckedAt:        time.Now(),
+	}
+
+	state := &fakePathState{rep: directRep}
+	var discoChecks, passiveChecks atomic.Int32
+	dialFake := func(dctx context.Context, _ p2pConfig, _ *p2pcrypto.PeerIdentity, _ p2pcrypto.PeerPublic) (p2p.FrameConn, error) {
+		var d net.Dialer
+		raw, derr := d.DialContext(dctx, "tcp", ln.Addr().String())
+		if derr != nil {
+			return nil, derr
+		}
+		return &fakePathReporterFrameConn{
+			FrameConn: p2p.WrapNamedStreamFrameConn(raw, "tailscale-system"),
+			state:     state,
+			disco:     &discoChecks,
+			pass:      &passiveChecks,
+		}, nil
+	}
+
+	spec := p2p.TransportSpec{Driver: "tailscale", Mode: "system", Addr: "mirai:8653"}
+	cfg := p2pConfig{
+		enabled:       true,
+		tier:          1,
+		identity:      clientKeyPath,
+		peerPub:       peerPubPath,
+		ownerKey:      ownerKeyPath,
+		transportName: "tailscale",
+		transportSpec: &spec,
+		timeout:       3 * time.Second,
+		turnTimeout:   3 * time.Second,
+	}
+
+	initFC, err := dialFake(ctx, cfg, clientID, peerID.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initEP, err := p2p.DialSession(ctx, initFC, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn := newP2PConnector(ctx, cfg, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil, initEP)
+	conn.dialFn = dialFake
+	defer conn.Close()
+
+	events := make(chan p2pPathEvent, 16)
+	conn.SetPathObserver(func(ev p2pPathEvent) {
+		if ev.Notice != "" || ev.FatalErr != nil {
+			events <- ev
+		}
+	})
+
+	// 1. Degrade direct -> DERP across Reconnect(): active Disco probe runs and emits degraded warning.
+	state.set(derpRep)
+	if _, err := conn.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect on DERP (require_direct=false): %v", err)
+	}
+	if discoChecks.Load() < 1 {
+		t.Fatal("expected active InspectPath(allowDiscoProbe=true) on Reconnect")
+	}
+	select {
+	case ev := <-events:
+		if !strings.Contains(ev.Notice, "Tailscale path degraded: direct -> RELAYED via Tailscale DERP (tok#7)") {
+			t.Fatalf("unexpected downgrade notice: %q", ev.Notice)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for direct -> DERP transition notice")
+	}
+
+	// 2. Upgrade DERP -> direct passively on stream keepalive tick.
+	state.set(directRep)
+	select {
+	case ev := <-events:
+		if !strings.Contains(ev.Notice, "Tailscale path upgraded: DERP (tok#7) -> DIRECT P2P (203.0.113.14:41641, 4.2ms)") {
+			t.Fatalf("unexpected upgrade notice: %q", ev.Notice)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for passive keepalive DERP -> direct upgrade notice")
+	}
+	if passiveChecks.Load() < 1 {
+		t.Fatal("expected passive InspectPath(allowDiscoProbe=false) on keepalive tick")
+	}
+
+	// 3. Enforce require_direct=true fail-closed when path degrades to DERP mid-session.
+	strictSpec := p2p.TransportSpec{
+		Driver: "tailscale",
+		Mode:   "system",
+		Addr:   "mirai:8653",
+		Extra:  map[string]string{"require_direct": "true"},
+	}
+	strictCfg := cfg
+	strictCfg.transportSpec = &strictSpec
+
+	strictFC, err := dialFake(ctx, strictCfg, clientID, peerID.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictEP, err := p2p.DialSession(ctx, strictFC, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictConn := newP2PConnector(ctx, strictCfg, clientID, peerID.Public(), p2pwire.ModeP2PPrivacyTier1, nil, strictEP)
+	strictConn.dialFn = dialFake
+	defer strictConn.Close()
+
+	strictEvents := make(chan p2pPathEvent, 8)
+	strictConn.SetPathObserver(func(ev p2pPathEvent) {
+		if ev.Notice != "" || ev.FatalErr != nil {
+			strictEvents <- ev
+		}
+	})
+
+	state.set(derpRep)
+	select {
+	case ev := <-strictEvents:
+		if ev.FatalErr == nil || !errors.Is(ev.FatalErr, p2p.ErrTailscaleDirectRequired) || !errors.Is(ev.FatalErr, p2pwire.ErrFailClosed) {
+			t.Fatalf("expected ErrTailscaleDirectRequired+ErrFailClosed, got %v", ev.FatalErr)
+		}
+		if !strings.Contains(ev.Notice, "require_direct violated") {
+			t.Fatalf("expected require_direct violated notice, got %q", ev.Notice)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for require_direct violation on keepalive tick")
+	}
+	if !strictConn.IsClosed() {
+		t.Fatal("expected strictConn to close fail-closed after require_direct violation")
+	}
+	_, err = strictConn.SendTurn(ctx, ownerPriv, p2pwire.PromptEnvelope{
+		SessionID: "strict", TurnNonce: "n1", Runtime: "hermes", CWD: ".", Payload: "blocked", Timestamp: time.Now().Unix(),
+	}, nil, nil, nil)
+	if !errors.Is(err, p2p.ErrTailscaleDirectRequired) || !errors.Is(err, p2pwire.ErrFailClosed) {
+		t.Fatalf("SendTurn after require_direct violation = %v, want ErrTailscaleDirectRequired", err)
 	}
 }

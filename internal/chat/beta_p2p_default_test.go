@@ -360,20 +360,38 @@ func TestBetaClientBackwardCompatibilityWithLegacyLatestPeer(t *testing.T) {
 		}
 	}()
 
-	// Beta client talks to legacy-peer without any P2P route: prints deprecation warning and completes turn!
-	var stdout, stderr bytes.Buffer
-	code := Run(context.Background(), []string{"--no-ota", "legacy-peer"}, strings.NewReader("CROSS_CHANNEL_HELLO\n/quit\n"), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("beta->legacy Run exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
-	}
-	out := stdout.String()
-	for _, want := range []string{
-		"[DEPRECATED]",
-		"legacy Honcho transport",
-		"LEGACY_V070_REPLY:CROSS_CHANNEL_HELLO",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("expected %q in cross-channel output, got:\n%s", want, out)
+	t.Run("fail-closed-without-legacy-honcho-opt-in", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"--no-ota", "legacy-peer"}, strings.NewReader("CROSS_CHANNEL_HELLO\n/quit\n"), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected fail-closed exit 1 without --legacy-honcho, got %d (stderr=%q stdout=%q)", code, stderr.String(), stdout.String())
 		}
-	}
+		errOut := stderr.String()
+		for _, want := range []string{"geminus p2p init", "geminus p2p trust"} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("expected %q in fail-closed stderr, got:\n%s", want, errOut)
+			}
+		}
+		if len(srv.Requests) != 0 {
+			t.Fatalf("expected 0 Honcho requests without --legacy-honcho, got %v", srv.Requests)
+		}
+	})
+
+	t.Run("explicit-legacy-honcho-opt-in", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"--legacy-honcho", "--no-ota", "legacy-peer"}, strings.NewReader("CROSS_CHANNEL_HELLO\n/quit\n"), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("beta->legacy Run(--legacy-honcho) exit %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"[DEPRECATED]",
+			"legacy Honcho transport",
+			"LEGACY_V070_REPLY:CROSS_CHANNEL_HELLO",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q in cross-channel output, got:\n%s", want, out)
+			}
+		}
+	})
 }

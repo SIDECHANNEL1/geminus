@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -110,11 +112,141 @@ func ParseListenSpec(raw string) (TransportSpec, error) {
 	return spec, nil
 }
 
+var (
+	tsnetHermesHomeFn    = defaultTSNetHermesHome
+	tsnetUserConfigDirFn = os.UserConfigDir
+	tsnetOSHostnameFn    = os.Hostname
+)
+
+func expandLeadingTilde(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || (runtime.GOOS == "windows" && strings.HasPrefix(p, `~\`)) {
+		if u, err := os.UserHomeDir(); err == nil && strings.TrimSpace(u) != "" {
+			if p == "~" {
+				return strings.TrimSpace(u)
+			}
+			return filepath.Join(strings.TrimSpace(u), p[2:])
+		}
+	}
+	return p
+}
+
+func defaultTSNetHermesHome() (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("HERMES_HOME")); raw != "" {
+		return expandLeadingTilde(raw), nil
+	}
+	if runtime.GOOS == "windows" {
+		localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+		userProfile := strings.TrimSpace(os.Getenv("USERPROFILE"))
+		for _, c := range [][2]string{{localAppData, "hermes"}, {userProfile, ".hermes"}} {
+			if c[0] == "" {
+				continue
+			}
+			dir := filepath.Join(c[0], c[1])
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				return dir, nil
+			}
+		}
+		if localAppData != "" {
+			return filepath.Join(localAppData, "hermes"), nil
+		}
+		if userProfile != "" {
+			return filepath.Join(userProfile, ".hermes"), nil
+		}
+		return "", errors.New("HERMES_HOME cannot be resolved")
+	}
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		return filepath.Join(home, ".hermes"), nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(strings.TrimSpace(home), ".hermes"), nil
+	}
+	return "", errors.New("HERMES_HOME cannot be resolved")
+}
+
+func resolveDefaultTSNetStateDir() (string, error) {
+	homeFn := tsnetHermesHomeFn
+	if homeFn == nil {
+		homeFn = defaultTSNetHermesHome
+	}
+	if hermesHome, err := homeFn(); err == nil && strings.TrimSpace(hermesHome) != "" {
+		return normalizeTSNetStateDir(filepath.Join(strings.TrimSpace(hermesHome), "p2p", "tsnet", "host"))
+	}
+
+	cfgFn := tsnetUserConfigDirFn
+	if cfgFn == nil {
+		cfgFn = os.UserConfigDir
+	}
+	cfgDir, err := cfgFn()
+	if err != nil || strings.TrimSpace(cfgDir) == "" {
+		return "", errors.New("cannot resolve HERMES_HOME or user config directory for tsnet state_dir")
+	}
+	return normalizeTSNetStateDir(filepath.Join(strings.TrimSpace(cfgDir), "geminus", "tsnet", "host"))
+}
+
+// DefaultTSNetStateDir returns the single host-level default embedded tsnet
+// state directory (<HERMES_HOME>/p2p/tsnet/host, falling back to
+// os.UserConfigDir()/geminus/tsnet/host only when HERMES_HOME cannot be resolved).
+func DefaultTSNetStateDir() (string, error) {
+	return resolveDefaultTSNetStateDir()
+}
+
+func sanitizeTSNetHostname(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return "host"
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "host"
+	}
+	return out
+}
+
+func defaultTSNetHostname() string {
+	hostFn := tsnetOSHostnameFn
+	if hostFn == nil {
+		hostFn = os.Hostname
+	}
+	raw, err := hostFn()
+	if err != nil {
+		raw = ""
+	}
+	out := "geminus-" + sanitizeTSNetHostname(raw)
+	if len(out) > 63 {
+		out = strings.TrimRight(out[:63], "-")
+	}
+	if out == "" || out == "geminus" {
+		return "geminus-host"
+	}
+	return out
+}
+
+// DefaultTSNetHostname returns the host-derived default embedded tsnet node
+// name (geminus-<sanitized-os-hostname>).
+func DefaultTSNetHostname() string {
+	return defaultTSNetHostname()
+}
+
 func normalizeTSNetStateDir(dir string) (string, error) {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
 		return "", nil
 	}
+	trimmed = expandLeadingTilde(trimmed)
 	abs, err := filepath.Abs(trimmed)
 	if err != nil {
 		return "", err
@@ -146,7 +278,7 @@ func normalizeTSNetStateDir(dir string) (string, error) {
 
 // validateMultiListenerSpecs checks cross-listener invariants before any listener is opened.
 // When multiple Tailscale tsnet listeners are configured, each must specify a non-empty,
-// unique StateDir so they never collide on tsnet's shared default tailscaled.state file.
+// unique StateDir so they never collide on tsnet's single host default state directory.
 func validateMultiListenerSpecs(specs []TransportSpec) error {
 	tsnetSpecs := make([]TransportSpec, 0)
 	for _, spec := range specs {
