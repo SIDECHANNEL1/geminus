@@ -333,7 +333,12 @@ def find_geminus_bin() -> str:
 
 def _geminus_current_version(binary: str) -> str:
     try:
-        done = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10)
+        kwargs: dict = {}
+        if sys.platform == "win32":
+            # The poller runs under pythonw.exe with no console; without this flag every
+            # periodic version probe pops a Terminal window that steals the foreground.
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        done = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10, **kwargs)
     except (OSError, subprocess.SubprocessError):
         return ""
     text = (done.stdout or done.stderr or "").strip()
