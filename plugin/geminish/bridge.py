@@ -654,6 +654,7 @@ def discover_hermes_models(binary: str = "", environ: dict | None = None, *,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
             )
         except (OSError, subprocess.SubprocessError):
             continue
